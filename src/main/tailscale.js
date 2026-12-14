@@ -153,7 +153,7 @@ function probeLocalOrigin(port, timeout = 2500) {
   });
 }
 
-async function inspect(port, { httpsPort } = {}) {
+async function inspect(port, { httpsPort, httpsPorts } = {}) {
   const ts = await status();
   const serve = await serveStatus();
   const handler = serve.ok ? findServeHandler(serve.config, "/drop") : null;
@@ -165,9 +165,17 @@ async function inspect(port, { httpsPort } = {}) {
   const serveUrl = ts.dnsName ? `https://${ts.dnsName}/drop/` : null;
   const directUrl = ts.tailnetIp ? `http://${ts.tailnetIp}:${port}/drop/` : null;
   const localUrl = `http://127.0.0.1:${port}/drop/`;
-  // Direct HTTPS to this process (own Tailscale cert). Fastest and still a secure
-  // context, so it's the preferred link whenever it's up.
-  const httpsDirectUrl = ts.dnsName && httpsPort ? `https://${ts.dnsName}:${httpsPort}/drop/` : null;
+  // Direct HTTPS listeners (own Tailscale cert) on multiple ports give phones
+  // 6 independent HTTP/1.1 TCP connections per origin (e.g. 12 total).
+  const resolvedHttpsPorts = Array.isArray(httpsPorts) && httpsPorts.length
+    ? httpsPorts.filter((p) => Number.isInteger(Number(p)) && Number(p) > 0)
+    : httpsPort
+      ? [httpsPort]
+      : [];
+  const httpsDirectUrls = ts.dnsName
+    ? resolvedHttpsPorts.map((p) => `https://${ts.dnsName}:${p}/drop/`)
+    : [];
+  const httpsDirectUrl = httpsDirectUrls[0] || null;
 
   return {
     ...ts,
@@ -184,6 +192,7 @@ async function inspect(port, { httpsPort } = {}) {
     // reachable, but NOT the QR link: a phone must be able to open the QR, and
     // the direct port may be blocked by the Windows firewall. Serve always works.
     httpsDirectUrl,
+    httpsDirectUrls,
     localUrl,
     preferredUrl: servePathConfigured && serveUrl ? serveUrl : directUrl || localUrl,
     serveCommand: `tailscale serve --bg --yes --set-path /drop http://127.0.0.1:${port}`,

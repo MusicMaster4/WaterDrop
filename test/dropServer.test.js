@@ -7,6 +7,7 @@ const fs = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
+const zlib = require("node:zlib");
 const { createDropServer } = require("../src/server/dropServer");
 
 test("uploads, lists, previews, downloads, deletes, and clears files", async () => {
@@ -803,6 +804,224 @@ test("renames files, honors retention settings, and answers 304 for matching ETa
 
     const files = await fetch(new URL("api/files", base));
     assert.equal((await files.json()).files[0].downloads, 0);
+  } finally {
+    await server.close();
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("supports gzip-compressed variable-size chunk uploads, upload resume status, and compressed chunk downloads", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "waterdrop-turbo-test-"));
+  const rendererDir = path.join(root, "renderer");
+  const dataDir = path.join(root, "data");
+  const downloads = path.join(root, "downloads");
+  await fs.mkdir(rendererDir, { recursive: true });
+  await fs.writeFile(path.join(rendererDir, "index.html"), "<!doctype html><title>WaterDrop</title>");
+
+  const server = await createDropServer({ dataDir, defaultDownloadDir: downloads, rendererDir, port: 48110 });
+  try {
+    const base = server.localUrl;
+    const textPayload = Buffer.from(
+      Array.from({ length: 12000 }, (_, i) => `row=${i},msg=waterdrop-high-speed-transfer-payload\n`).join(""),
+      "utf8"
+    );
+    const expectedHash = sha256(textPayload);
+    const id = "77777777-7777-4777-8777-777777777777";
+
+    // Variable adaptive chunk boundaries, sent out-of-order and gzip-compressed.
+    const ranges = [
+      [0, 65536],
+      [65536, 196608],
+      [196608, 393216],
+      [393216, textPayload.length],
+    ];
+
+    const sendGzipChunk = ([start, end]) => {
+      const raw = textPayload.subarray(start, end);
+      const gz = zlib.gzipSync(raw, { level: 1 });
+      return fetch(new URL("api/files/raw", base), {
+        method: "POST",
+        body: gz,
+        headers: {
+          "Content-Type": "text/plain",
+          "X-WaterDrop-File-Name": encodeURIComponent("big-log.txt"),
+          "X-WaterDrop-Mime-Type": "text/plain",
+          "X-WaterDrop-Upload-Id": id,
+          "X-WaterDrop-Chunk-Offset": String(start),
+          "X-WaterDrop-Total-Size": String(textPayload.length),
+          "X-WaterDrop-Chunk-Encoding": "gzip",
+          "X-WaterDrop-Chunk-Length": String(raw.length),
+        },
+      });
+    };
+
+    // Send first two chunks (out of order) and verify resumable status endpoint.
+    const partial = await Promise.all([sendGzipChunk(ranges[2]), sendGzipChunk(ranges[0])]);
+    assert.equal(partial[0].status, 200);
+    assert.equal(partial[1].status, 200);
+
+    const statusRes = await fetch(new URL(`api/uploads/${id}/status`, base));
+    assert.equal(statusRes.status, 200);
+    const statusBody = await statusRes.json();
+    assert.equal(statusBody.exists, true);
+    assert.equal(statusBody.totalSize, textPayload.length);
+    assert.equal(statusBody.received.length, 2);
+
+    // Send remaining chunks + a duplicate retry of chunk 0 concurrently.
+    const rest = await Promise.all([
+      sendGzipChunk(ranges[0]),
+      sendGzipChunk(ranges[1]),
+      sendGzipChunk(ranges[3]),
+    ]);
+    const finalRes = rest.find((r) => r.status === 201);
+    assert.ok(finalRes, "Expected final chunk to commit with 201");
+    const committed = (await finalRes.json()).files[0];
+    assert.equal(committed.size, textPayload.length);
+    assert.equal(committed.sha256, expectedHash);
+
+    // Download back via fast /chunk endpoint with gzip acceleration and verify
+    // byte-identical reassembly + single logical download count.
+    const half = Math.floor(textPayload.length / 2);
+    const [part1, part2] = await Promise.all([
+      fetch(new URL(`api/files/${id}/chunk?offset=0&length=${half}`, base)),
+      fetch(new URL(`api/files/${id}/chunk?offset=${half}&length=${textPayload.length - half}`, base), {
+        headers: { "X-WaterDrop-No-Count": "1" },
+      }),
+    ]);
+    assert.equal(part1.status, 200);
+    assert.equal(part2.status, 200);
+    assert.equal(part1.headers.get("x-waterdrop-compressed"), "1");
+    assert.equal(part2.headers.get("x-waterdrop-compressed"), "1");
+    const reassembled = Buffer.concat([
+      Buffer.from(await part1.arrayBuffer()),
+      Buffer.from(await part2.arrayBuffer()),
+    ]);
+    assert.equal(reassembled.length, textPayload.length);
+    assert.equal(sha256(reassembled), expectedHash);
+    await waitForDownloads(base, id, 1);
+
+    // Incompressible media/random bytes should bypass gzip cleanly (0 CPU waste).
+    const randomBin = crypto.randomBytes(96 * 1024);
+    const binId = "88888888-8888-4888-8888-888888888888";
+    const binUpload = await fetch(new URL("api/files/raw", base), {
+      method: "POST",
+      body: randomBin,
+      headers: {
+        "Content-Type": "application/octet-stream",
+        "X-WaterDrop-File-Name": encodeURIComponent("random.bin"),
+        "X-WaterDrop-Mime-Type": "application/octet-stream",
+        "X-WaterDrop-Upload-Id": binId,
+      },
+    });
+    assert.equal(binUpload.status, 201);
+    const binChunk = await fetch(new URL(`api/files/${binId}/chunk?offset=0&length=${randomBin.length}`, base));
+    assert.equal(binChunk.status, 200);
+    assert.equal(binChunk.headers.get("x-waterdrop-compressed"), null);
+    assert.equal(sha256(Buffer.from(await binChunk.arrayBuffer())), sha256(randomBin));
+  } finally {
+    await server.close();
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("desktop importFromLocalPath and streaming copyToDownloadDir report progress and support cancellation", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "waterdrop-native-io-test-"));
+  const rendererDir = path.join(root, "renderer");
+  const dataDir = path.join(root, "data");
+  const downloads = path.join(root, "downloads");
+  const sourceFile = path.join(root, "source.dat");
+  await fs.mkdir(rendererDir, { recursive: true });
+  await fs.writeFile(path.join(rendererDir, "index.html"), "<!doctype html><title>WaterDrop</title>");
+  const payload = crypto.randomBytes(512 * 1024);
+  await fs.writeFile(sourceFile, payload);
+
+  const server = await createDropServer({ dataDir, defaultDownloadDir: downloads, rendererDir, port: 48120 });
+  try {
+    const importTicks = [];
+    const imported = await server.store.importFromLocalPath({
+      id: "99999999-9999-4999-8999-999999999999",
+      sourcePath: sourceFile,
+      originalName: "source.dat",
+      mimeType: "application/octet-stream",
+      onProgress: (p) => importTicks.push(p),
+    });
+    assert.ok(imported.file);
+    assert.equal(imported.file.size, payload.length);
+    assert.equal(imported.file.sha256, sha256(payload));
+    assert.ok(importTicks.length > 0);
+    assert.equal(importTicks[importTicks.length - 1].loadedBytes, payload.length);
+
+    const saveTicks = [];
+    const savedPath = await server.store.copyToDownloadDir(imported.file.id, downloads, {
+      onProgress: (p) => saveTicks.push(p),
+    });
+    const savedBytes = await fs.readFile(savedPath);
+    assert.equal(sha256(savedBytes), sha256(payload));
+    assert.ok(saveTicks.length > 0);
+    assert.equal(saveTicks[saveTicks.length - 1].loadedBytes, payload.length);
+
+    // Pre-aborted import must fail cleanly without leaving a shelf entry or placeholder.
+    const aborted = new AbortController();
+    aborted.abort();
+    await assert.rejects(
+      () =>
+        server.store.importFromLocalPath({
+          id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          sourcePath: sourceFile,
+          originalName: "cancelled.dat",
+          signal: aborted.signal,
+        }),
+      (err) => err?.name === "AbortError" || err?.code === "ABORT_ERR"
+    );
+    assert.equal(server.store.get("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"), null);
+    assert.equal(server.store.listPendingUploads().length, 0);
+  } finally {
+    await server.close();
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("folder ZIP response includes exact Content-Length and renderer CSP allows direct HTTPS origins", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "waterdrop-zip-csp-test-"));
+  const rendererDir = path.join(root, "renderer");
+  const dataDir = path.join(root, "data");
+  const downloads = path.join(root, "downloads");
+  await fs.mkdir(rendererDir, { recursive: true });
+  await fs.writeFile(path.join(rendererDir, "index.html"), "<!doctype html><title>WaterDrop</title>");
+
+  const indexHtml = await fs.readFile(path.join(__dirname, "..", "src", "renderer", "index.html"), "utf8");
+  assert.match(indexHtml, /connect-src[^"]*https:/);
+
+  const server = await createDropServer({ dataDir, defaultDownloadDir: downloads, rendererDir, port: 48130 });
+  try {
+    const base = server.localUrl;
+    const folder = (
+      await (
+        await fetch(new URL("api/folders", base), {
+          method: "POST",
+          body: JSON.stringify({ name: "Archive" }),
+          headers: { "Content-Type": "application/json" },
+        })
+      ).json()
+    ).folder;
+
+    await fetch(new URL("api/files/raw", base), {
+      method: "POST",
+      body: Buffer.from("hello zip content"),
+      headers: {
+        "Content-Type": "text/plain",
+        "X-WaterDrop-File-Name": encodeURIComponent("note.txt"),
+        "X-WaterDrop-Mime-Type": "text/plain",
+        "X-WaterDrop-Folder-Id": folder.id,
+      },
+    });
+
+    const zipRes = await fetch(new URL(`api/files/${folder.id}/download`, base));
+    assert.equal(zipRes.status, 200);
+    const declaredLen = Number(zipRes.headers.get("content-length"));
+    const body = Buffer.from(await zipRes.arrayBuffer());
+    assert.ok(declaredLen > 0);
+    assert.equal(body.length, declaredLen);
   } finally {
     await server.close();
     await fs.rm(root, { recursive: true, force: true });
