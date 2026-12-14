@@ -437,6 +437,9 @@ body::before {
   flex-direction: column;
   gap: 14px;
 }
+.work.has-transfers {
+  padding-bottom: calc(184px + env(safe-area-inset-bottom));
+}
 
 .work-head {
   display: flex;
@@ -687,93 +690,261 @@ body::before {
   margin-top: 2px;
 }
 
-/* ---- Upload progress ---- */
-.uploads {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
+/* ---- Floating Transfer Dock (always visible on mobile & desktop) ---- */
+.transfer-dock {
+  position: fixed;
+  left: 10px;
+  right: 10px;
+  bottom: calc(10px + env(safe-area-inset-bottom));
+  z-index: 380;
+  border: 1px solid var(--line-strong);
+  border-radius: 14px;
+  background: rgba(14, 14, 18, 0.94);
+  -webkit-backdrop-filter: blur(18px);
+  backdrop-filter: blur(18px);
+  box-shadow:
+    0 20px 54px rgba(0, 0, 0, 0.78),
+    inset 0 1px 0 rgba(247, 248, 250, 0.06);
+  overflow: hidden;
+  animation: dockRise 300ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
-.upload-row {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  background: var(--panel);
-  padding: 10px 12px;
-  animation: riseFade 320ms var(--ease) both;
-}
-.upload-top {
+.transfer-dock-head {
+  width: 100%;
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
+  padding: 9px 12px;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  background: rgba(247, 248, 250, 0.03);
+  color: var(--text);
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.15s ease;
+}
+.transfer-dock.is-collapsed .transfer-dock-head {
+  border-bottom: none;
+}
+.transfer-dock-head:hover {
+  background: rgba(247, 248, 250, 0.06);
+}
+.transfer-dock-title {
+  color: var(--ink);
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.transfer-dock-speed {
+  margin-left: auto;
+  color: #b8ddf5;
+  font-weight: 700;
+}
+.transfer-dock-chevron {
+  display: inline-grid;
+  place-items: center;
+  color: var(--muted);
+}
+.transfer-dock-list {
+  display: flex;
+  flex-direction: column;
+  max-height: min(44vh, 320px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.tx-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 12px;
+  border-bottom: 1px solid var(--line);
+  animation: riseFade 240ms var(--ease) both;
+  transition: background 0.25s ease;
+}
+.tx-card:last-child {
+  border-bottom: none;
+}
+.tx-card.is-done {
+  background: linear-gradient(90deg, rgba(143, 184, 154, 0.08), transparent 65%);
+}
+.tx-card.is-error {
+  background: linear-gradient(90deg, rgba(207, 122, 107, 0.08), transparent 65%);
+}
+
+.tx-head {
+  display: flex;
+  align-items: center;
+  gap: 9px;
   min-width: 0;
 }
-.upload-name {
+.tx-badge {
+  width: 28px;
+  height: 28px;
+  flex: none;
+  border-radius: 8px;
+  display: inline-grid;
+  place-items: center;
+  border: 1px solid rgba(247, 248, 250, 0.14);
+  background: rgba(247, 248, 250, 0.06);
+  color: var(--ink);
+  transition: background 0.2s ease, border-color 0.2s ease, color 0.2s ease;
+}
+.tx-badge.is-download {
+  border-color: rgba(169, 212, 242, 0.26);
+  background: rgba(169, 212, 242, 0.12);
+  color: #b8ddf5;
+}
+.tx-badge.is-done {
+  border-color: rgba(143, 184, 154, 0.4);
+  background: rgba(143, 184, 154, 0.18);
+  color: var(--ok);
+  animation: txDonePop 340ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+.tx-badge.is-error {
+  border-color: rgba(207, 122, 107, 0.36);
+  background: rgba(207, 122, 107, 0.14);
+  color: var(--danger);
+}
+.tx-arrow-drop {
+  animation: txArrowDrop 1.05s ease-in-out infinite;
+}
+.tx-arrow-rise {
+  animation: txArrowRise 1.05s ease-in-out infinite;
+}
+.tx-name {
   flex: 1;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: var(--text);
-  font-size: 0.85rem;
+  color: var(--ink);
+  font-weight: 600;
+  font-size: 0.84rem;
 }
-.upload-status {
+.tx-pct {
   flex: none;
-  color: var(--muted);
+  color: var(--ink);
+  font-weight: 700;
+  letter-spacing: 0.02em;
 }
-.upload-status.ok {
+.tx-pct.ok {
   color: var(--ok);
 }
-.upload-status.err {
+.tx-pct.err {
   color: var(--danger);
 }
-.upload-status.queued {
-  color: var(--faint);
+.tx-pct.queued {
+  color: var(--muted);
 }
-.upload-dismiss {
+.tx-icon-btn {
   width: 26px;
   height: 26px;
   border-color: transparent;
-  background: transparent;
+  background: rgba(247, 248, 250, 0.04);
 }
-.upload-tail {
-  display: flex;
-  align-items: center;
-  gap: 10px;
+.tx-icon-btn:hover {
+  background: rgba(247, 248, 250, 0.12);
 }
-.upload-bar {
-  flex: 1;
-  height: 6px;
+
+/* Dedicated 100%-width progress track -- never shares a row with speed or buttons */
+.tx-track {
+  position: relative;
+  width: 100%;
+  height: 7px;
   border-radius: 99px;
-  background: var(--panel-solid);
+  background: rgba(247, 248, 250, 0.09);
   overflow: hidden;
 }
-.upload-bar-fill {
+.tx-fill {
+  position: relative;
   height: 100%;
   width: 0;
   border-radius: 99px;
-  background: var(--ink);
-  transition: width 0.2s ease;
+  background: linear-gradient(90deg, rgba(247, 248, 250, 0.72), #ffffff);
+  box-shadow: 0 0 12px rgba(247, 248, 250, 0.32);
+  overflow: hidden;
+  transition: width 120ms linear, background 220ms ease;
 }
-.upload-bar-fill[data-status="done"] {
+.tx-fill.is-download {
+  background: linear-gradient(90deg, #7fb8df, #e8f5ff);
+  box-shadow: 0 0 12px rgba(154, 206, 242, 0.44);
+}
+.tx-fill.is-done {
   background: var(--ok);
+  box-shadow: 0 0 14px rgba(143, 184, 154, 0.45);
 }
-.upload-bar-fill[data-status="error"] {
+.tx-fill.is-error {
   background: var(--danger);
+  box-shadow: none;
 }
-.upload-bar-fill[data-status="queued"],
-.upload-bar-fill[data-status="syncing"],
-.upload-bar-fill[data-status="preparing"] {
+.tx-fill.is-queued {
   background: var(--silver);
-  opacity: 0.55;
+  opacity: 0.45;
+  box-shadow: none;
 }
-.upload-bar-fill[data-status="downloading"] {
-  background: var(--ink);
+.tx-card.is-active .tx-fill:not(.is-done):not(.is-error):not(.is-queued)::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 55%;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.52) 50%,
+    transparent 100%
+  );
+  animation: txSheen 1.2s linear infinite;
 }
-.upload-cancel {
-  flex: none;
-  padding-inline: 8px;
+.tx-track.is-indeterminate .tx-fill {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 42% !important;
+  transition: none;
+  animation: txIndeterminate 1.15s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+.tx-track.is-indeterminate .tx-fill::after {
+  display: none;
+}
+
+.tx-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  line-height: 1.3;
+}
+.tx-telemetry {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+}
+.tx-speed {
+  color: var(--ink);
+  font-weight: 700;
+}
+.tx-state-ok {
+  color: var(--ok);
+  font-weight: 600;
+}
+.tx-boost {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(247, 248, 250, 0.08);
+  border: 1px solid rgba(247, 248, 250, 0.14);
+  color: var(--silver);
+  font-size: 0.64rem;
+  letter-spacing: 0.04em;
+}
+.tx-bytes {
+  margin-left: auto;
+  white-space: nowrap;
 }
 
 /* ---- Shelf / file cards ---- */
@@ -795,6 +966,8 @@ body::before {
 }
 
 .file {
+  position: relative;
+  overflow: hidden;
   display: grid;
   grid-template-columns: 92px minmax(0, 1fr);
   align-items: center;
@@ -805,11 +978,56 @@ body::before {
   padding: 12px;
   cursor: pointer;
   animation: riseFade 380ms var(--ease) both;
-  transition: border-color 0.15s ease, background 0.15s ease, transform 0.08s ease;
+  transition: border-color 0.18s ease, background 0.18s ease, transform 0.08s ease;
 }
 .file:hover {
   border-color: var(--line-strong);
   background: var(--panel-strong);
+}
+.file.is-downloading {
+  border-color: rgba(169, 212, 242, 0.42);
+  background: linear-gradient(180deg, rgba(169, 212, 242, 0.06), var(--panel));
+}
+.file.is-download-done {
+  border-color: rgba(143, 184, 154, 0.45);
+  background: linear-gradient(180deg, rgba(143, 184, 154, 0.07), var(--panel));
+}
+.btn-solid.is-busy {
+  background: #d8eefc;
+  border-color: #d8eefc;
+  color: #08080a;
+}
+.btn-solid.is-done {
+  background: var(--ok);
+  border-color: var(--ok);
+  color: #08080a;
+}
+.file-progress-rail {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 3px;
+  background: rgba(247, 248, 250, 0.08);
+  overflow: hidden;
+  pointer-events: none;
+}
+.file-progress-rail span {
+  display: block;
+  height: 100%;
+  width: 0;
+  background: linear-gradient(90deg, #7fb8df, #eff8ff);
+  box-shadow: 0 0 10px rgba(154, 206, 242, 0.5);
+  transition: width 120ms linear, background 220ms ease;
+}
+.file-progress-rail.is-done span {
+  background: var(--ok);
+  box-shadow: 0 0 10px rgba(143, 184, 154, 0.55);
+}
+.file-progress-rail.is-indeterminate span {
+  width: 40% !important;
+  transition: none;
+  animation: txIndeterminate 1.15s cubic-bezier(0.4, 0, 0.2, 1) infinite;
 }
 .file-folder .file-tile {
   color: var(--ink);
@@ -982,6 +1200,21 @@ body::before {
   height: 12px;
   width: 44%;
   margin-top: 2px;
+}
+.placeholder-progress {
+  width: 100%;
+  height: 5px;
+  border-radius: 99px;
+  background: rgba(247, 248, 250, 0.09);
+  overflow: hidden;
+  margin-top: 4px;
+}
+.placeholder-progress-fill {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, rgba(247, 248, 250, 0.65), #ffffff);
+  transition: width 240ms linear;
 }
 .placeholder-pill {
   height: 28px;
@@ -1257,6 +1490,63 @@ body::before {
     transform: translateX(100%);
   }
 }
+@keyframes dockRise {
+  from {
+    opacity: 0;
+    transform: translateY(18px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes txDonePop {
+  0% {
+    transform: scale(0.76);
+    opacity: 0.45;
+  }
+  60% {
+    transform: scale(1.1);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+@keyframes txArrowDrop {
+  0%,
+  100% {
+    transform: translateY(-1.5px);
+  }
+  50% {
+    transform: translateY(2px);
+  }
+}
+@keyframes txArrowRise {
+  0%,
+  100% {
+    transform: translateY(1.5px);
+  }
+  50% {
+    transform: translateY(-2px);
+  }
+}
+@keyframes txSheen {
+  0% {
+    transform: translateX(-120%);
+  }
+  100% {
+    transform: translateX(240%);
+  }
+}
+@keyframes txIndeterminate {
+  0% {
+    transform: translateX(-115%);
+  }
+  100% {
+    transform: translateX(265%);
+  }
+}
 /* ============================================================
    DESKTOP -- landscape two-column command surface
    ============================================================ */
@@ -1304,6 +1594,19 @@ body::before {
     padding: 26px 30px 60px;
     gap: 16px;
   }
+  .work.has-transfers {
+    padding-bottom: 132px;
+  }
+
+  .transfer-dock {
+    left: auto;
+    right: 24px;
+    bottom: 24px;
+    width: min(430px, calc(100vw - 48px));
+  }
+  .transfer-dock-list {
+    max-height: min(50vh, 420px);
+  }
 
   .dropzone {
     min-height: 132px;
@@ -1350,10 +1653,19 @@ body::before {
 
 /* Reduced motion: honor the OS setting, keep idle work nil. */
 @media (prefers-reduced-motion: reduce) {
-  * {
+  *,
+  *::before,
+  *::after {
     animation-duration: 0.001ms !important;
     animation-delay: 0ms !important;
     transition-duration: 0.001ms !important;
+  }
+  .tx-card.is-active .tx-fill::after,
+  .tx-arrow-drop,
+  .tx-arrow-rise,
+  .tx-track.is-indeterminate .tx-fill,
+  .file-progress-rail.is-indeterminate span {
+    animation: none !important;
   }
 }
 

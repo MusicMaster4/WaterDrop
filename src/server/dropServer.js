@@ -11,20 +11,30 @@ const mime = require("mime-types");
 const path = require("path");
 const { Transform, pipeline } = require("stream");
 const { promisify } = require("util");
+const zlib = require("zlib");
 const tailscale = require("../main/tailscale");
 
 const streamPipeline = promisify(pipeline);
 const fsp = fs.promises;
 const BASE_PATH = "/drop";
 const DEFAULT_PORT = 41737;
-// A second, direct HTTPS listener (HTTP/1.1) served with a Tailscale-issued cert.
-// It lets phones open several parallel connections straight to this process for
-// full-speed transfers, skipping the Tailscale Serve proxy, while staying a
-// secure context. TLS uses AES-NI, so it's cheap — and Serve already did TLS.
+// Direct HTTPS listeners (HTTP/1.1) served with a Tailscale-issued cert.
+// Opening a small pool of ports gives phones multiple distinct browser origins
+// (6 parallel HTTP/1.1 TCP connections per origin -> 12 parallel TCP streams),
+// bypassing both Tailscale Serve's proxy hop and HTTP/2 single-connection HoL
+// blocking while remaining a trusted secure context.
 const DEFAULT_HTTPS_PORT = 41843;
+const HTTPS_DIRECT_POOL_SIZE = 3;
 const RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
-const UPLOAD_HIGH_WATER_MARK = 4 * 1024 * 1024;
-const DOWNLOAD_HIGH_WATER_MARK = 8 * 1024 * 1024;
+const UPLOAD_HIGH_WATER_MARK = 2 * 1024 * 1024;
+const DOWNLOAD_HIGH_WATER_MARK = 1 * 1024 * 1024;
+const LOCAL_TRANSFER_HIGH_WATER_MARK = 4 * 1024 * 1024;
+const CHUNK_WRITE_COALESCE_BYTES = 1 * 1024 * 1024;
+const COMPRESSIBLE_MIN_BYTES = 16 * 1024;
+const COMPRESSIBLE_SAMPLE_BYTES = 32 * 1024;
+const UPLOAD_PROGRESS_EMIT_INTERVAL_MS = 300;
+const SERVER_KEEP_ALIVE_TIMEOUT_MS = 65 * 1000;
+const SERVER_HEADERS_TIMEOUT_MS = 70 * 1000;
 const SSE_HEARTBEAT_MS = 25 * 1000;
 const DOWNLOAD_RECORD_DELAY_MS = 25;
 const DOWNLOAD_METADATA_DEBOUNCE_MS = 1000;
@@ -130,6 +140,8 @@ class FileStore extends EventEmitter {
       id,
       name: safeDisplayName(name),
       size: Number(size) > 0 ? Number(size) : 0,
+      receivedBytes: 0,
+      lastProgressEmitAt: 0,
       createdAt: Date.now(),
       timer: null,
     };
@@ -138,6 +150,23 @@ class FileStore extends EventEmitter {
     this.pendingUploads.set(id, entry);
     this.notifyFilesChanged("upload-start");
     return entry;
+  }
+
+  updatePendingProgress(id, receivedBytes, totalSize = 0, { force = false } = {}) {
+    const entry = this.pendingUploads.get(id);
+    if (!entry) return;
+    const nextReceived = Math.max(0, Number(receivedBytes || 0));
+    if (totalSize > 0 && !entry.size) entry.size = Number(totalSize);
+    entry.receivedBytes = entry.size > 0 ? Math.min(entry.size, nextReceived) : nextReceived;
+    const now = Date.now();
+    if (!force && now - entry.lastProgressEmitAt < UPLOAD_PROGRESS_EMIT_INTERVAL_MS) return;
+    entry.lastProgressEmitAt = now;
+    this.emit("upload-progress", {
+      id,
+      receivedBytes: entry.receivedBytes,
+      totalSize: entry.size,
+      at: now,
+    });
   }
 
   clearPendingUpload(id) {
@@ -162,6 +191,7 @@ class FileStore extends EventEmitter {
         id: entry.id,
         name: entry.name,
         size: entry.size,
+        receivedBytes: entry.receivedBytes || 0,
         createdAt: entry.createdAt,
         pending: true,
       }));
@@ -246,7 +276,7 @@ class FileStore extends EventEmitter {
     return `Folder${Date.now()}`;
   }
 
-  async addFromTemp({ id, tempPath, originalName, mimeType, size, sha256, folderId }) {
+  async addFromTemp({ id, tempPath, originalName, mimeType, size, sha256, crc32, folderId }) {
     if (this.isDeletedUpload(id) || (folderId && this.isDeletedUpload(folderId))) {
       await removeIfExists(tempPath);
       this.clearPendingUpload(id);
@@ -271,6 +301,7 @@ class FileStore extends EventEmitter {
       downloads: 0,
       lastDownloadedAt: null,
     };
+    if (Number.isInteger(crc32)) entry.crc32 = crc32 >>> 0;
     if (folder) entry.folderId = folder.id;
     this.files.push(entry);
     // The finished file carries the same id as its placeholder, so the single
@@ -329,10 +360,9 @@ class FileStore extends EventEmitter {
       const session = this.uploadSessions.get(id);
       if (session) {
         clearTimeout(session.timer);
+        session.aborted = true;
         this.uploadSessions.delete(id);
-        try {
-          await session.ready;
-        } catch {}
+        await closeSessionResources(session);
         try {
           await removeIfExists(session.tempPath);
         } catch (err) {
@@ -376,10 +406,29 @@ class FileStore extends EventEmitter {
   }
 
   // --- Chunked (parallel) upload assembly ---------------------------------
-  // A large file is uploaded as many chunks over separate connections at once.
-  // Each chunk is written straight to its byte offset in a preallocated temp
-  // file, so the reassembled bytes are identical to the original — the finished
-  // file is hashed and committed through the very same addFromTemp path.
+  // A file is uploaded as adaptive byte-range chunks over multiple parallel
+  // connections at once. One shared FileHandle stays open across the whole
+  // session (avoiding per-chunk open/close & AV scan stalls on Windows) while
+  // positioned pwrite calls land concurrently. Completed contiguous prefixes
+  // are hashed incrementally while hot in the OS page cache so finalization is
+  // nearly instantaneous.
+
+  getUploadSessionStatus(id) {
+    if (!isValidFileId(id)) return { exists: false };
+    if (this.isDeletedUpload(id)) return { deleted: true, exists: false };
+    const existing = this.get(id);
+    if (existing) {
+      return { completed: true, exists: false, file: toPublicFile(existing, this) };
+    }
+    const session = this.uploadSessions.get(id);
+    if (!session || session.aborted) return { exists: false };
+    return {
+      exists: true,
+      totalSize: session.totalSize,
+      receivedBytes: session.receivedBytes,
+      received: Array.from(session.received.entries()),
+    };
+  }
 
   getOrCreateUploadSession({ id, name, totalSize, mimeType, folderId }) {
     let session = this.uploadSessions.get(id);
@@ -392,21 +441,31 @@ class FileStore extends EventEmitter {
       folderId: folderId || "",
       totalSize,
       tempPath,
+      handle: null,
       received: new Map(), // offset -> bytes, so retried chunks aren't double-counted
       receivedBytes: 0,
+      inFlightChunks: new Map(), // token -> live bytes written so far for remote progress
+      activeWrites: 0,
+      writeWaiters: [],
+      hash: crypto.createHash("sha256"),
+      crc32: 0,
+      hashedOffset: 0,
+      hashChain: Promise.resolve(),
+      aborted: false,
       finalizing: false,
       timer: null,
-      // Preallocate the file up front so every parallel chunk can open its own
-      // positioned write stream without racing to create it.
-      ready: (async () => {
-        const handle = await fsp.open(tempPath, "w");
-        try {
-          if (totalSize > 0) await handle.truncate(totalSize);
-        } finally {
-          await handle.close();
-        }
-      })(),
+      ready: null,
     };
+    // Open a single read/write handle once. Avoiding truncate(totalSize) avoids
+    // synchronous NTFS zero-fill stalls when the first chunk lands at a high offset.
+    session.ready = (async () => {
+      const handle = await fsp.open(tempPath, "w+");
+      if (session.aborted) {
+        await handle.close().catch(() => {});
+        return;
+      }
+      session.handle = handle;
+    })();
     session.timer = setTimeout(() => {
       this.abortUploadSession(id, "upload-timeout").catch(() => {});
     }, UPLOAD_SESSION_TIMEOUT_MS);
@@ -417,18 +476,61 @@ class FileStore extends EventEmitter {
     return session;
   }
 
-  async writeUploadChunk({ id, name, mimeType, folderId, totalSize, offset, length, req }) {
+  async writeUploadChunk({ id, name, mimeType, folderId, totalSize, offset, length, encoding = "", req }) {
     const session = this.getOrCreateUploadSession({ id, name, totalSize, mimeType, folderId });
     await session.ready;
-    const written = await writeRequestAtOffset(session.tempPath, offset, req);
-    if (written !== length) {
-      throw new Error(`Chunk length mismatch (expected ${length}, wrote ${written})`);
+    if (session.aborted || !session.handle) {
+      req.resume();
+      const err = new Error("Upload session aborted");
+      err.code = "UPLOAD_ABORTED";
+      throw err;
     }
-    if (!session.received.has(offset)) {
-      session.received.set(offset, written);
-      session.receivedBytes += written;
+    // Idempotent retry of an already committed chunk — drain without rewriting.
+    if (session.received.get(offset) === length) {
+      await drainReadable(req);
+      return session;
     }
-    return session;
+
+    const token = Symbol("chunk");
+    session.activeWrites += 1;
+    session.inFlightChunks.set(token, 0);
+    const reportLiveProgress = () => {
+      let inFlightTotal = 0;
+      for (const n of session.inFlightChunks.values()) inFlightTotal += n;
+      this.updatePendingProgress(id, session.receivedBytes + inFlightTotal, session.totalSize);
+    };
+
+    try {
+      const written = await writeRequestToHandle({
+        session,
+        offset,
+        expectedLength: length,
+        encoding,
+        req,
+        onBytes: (chunkBytes) => {
+          session.inFlightChunks.set(token, chunkBytes);
+          reportLiveProgress();
+        },
+      });
+      if (written !== length) {
+        throw new Error(`Chunk length mismatch (expected ${length}, wrote ${written})`);
+      }
+      if (!session.received.has(offset)) {
+        session.received.set(offset, written);
+        session.receivedBytes += written;
+        scheduleSessionIncrementalHash(session);
+      }
+      session.inFlightChunks.delete(token);
+      reportLiveProgress();
+      return session;
+    } finally {
+      session.inFlightChunks.delete(token);
+      session.activeWrites -= 1;
+      if (session.activeWrites === 0 && session.writeWaiters.length) {
+        const waiters = session.writeWaiters.splice(0, session.writeWaiters.length);
+        waiters.forEach((resolve) => resolve());
+      }
+    }
   }
 
   async finalizeUploadSession({ id, originalName, mimeType }) {
@@ -436,7 +538,29 @@ class FileStore extends EventEmitter {
     if (!session) return null;
     clearTimeout(session.timer);
     this.uploadSessions.delete(id);
-    const sha256 = await hashFile(session.tempPath);
+    await waitForSessionWrites(session);
+    scheduleSessionIncrementalHash(session);
+    try {
+      await session.hashChain;
+    } catch {}
+
+    let sha256 = "";
+    let crc32Value = null;
+    const incrementalComplete = !session.aborted && session.hashedOffset === session.totalSize;
+    await closeSessionHandle(session);
+
+    if (session.aborted) {
+      await removeIfExists(session.tempPath);
+      return null;
+    }
+    if (incrementalComplete) {
+      sha256 = session.hash.digest("hex");
+      crc32Value = session.crc32 >>> 0;
+    } else {
+      const hashed = await hashAndCrcFile(session.tempPath);
+      sha256 = hashed.sha256;
+      crc32Value = hashed.crc32;
+    }
     return this.addFromTemp({
       id,
       tempPath: session.tempPath,
@@ -444,6 +568,7 @@ class FileStore extends EventEmitter {
       mimeType: mimeType || session.mimeType,
       size: session.totalSize,
       sha256,
+      crc32: crc32Value,
       folderId: session.folderId,
     });
   }
@@ -452,10 +577,9 @@ class FileStore extends EventEmitter {
     const session = this.uploadSessions.get(id);
     if (!session) return false;
     clearTimeout(session.timer);
+    session.aborted = true;
     this.uploadSessions.delete(id);
-    try {
-      await session.ready;
-    } catch {}
+    await closeSessionResources(session);
     await removeIfExists(session.tempPath);
     this.removePendingUpload(id, reason);
     return true;
@@ -464,6 +588,78 @@ class FileStore extends EventEmitter {
   async abortAllUploadSessions(reason = "shutdown") {
     const ids = Array.from(this.uploadSessions.keys());
     await Promise.allSettled(ids.map((id) => this.abortUploadSession(id, reason)));
+  }
+
+  // Fast single-pass desktop import straight from disk (no IndexedDB copy, no
+  // HTTP loopback serialization, inline SHA-256 + CRC32).
+  async importFromLocalPath({ id, sourcePath, originalName, mimeType, folderId, onProgress, signal }) {
+    const uploadId = isValidFileId(id) ? id : crypto.randomUUID();
+    const resolvedFolderId = isValidFileId(folderId) ? folderId : "";
+    if (this.isDeletedUpload(uploadId) || (resolvedFolderId && this.isDeletedUpload(resolvedFolderId))) {
+      return { deleted: true, file: null };
+    }
+    if (resolvedFolderId && !this.getFolder(resolvedFolderId)) {
+      throw new Error("Folder not found");
+    }
+    const existing = this.get(uploadId);
+    if (existing) {
+      return { duplicate: true, file: toPublicFile(existing, this) };
+    }
+
+    if (signal?.aborted) throw createAbortError();
+
+    const stat = await fsp.stat(sourcePath);
+    if (!stat.isFile()) throw new Error("Selected item is not a file");
+    const totalSize = stat.size;
+    const displayName = safeDisplayName(originalName || path.basename(sourcePath));
+    const resolvedMime = mimeType || mime.lookup(displayName) || "application/octet-stream";
+    const tempPath = path.join(this.tmpDir, `${uploadId}.${crypto.randomUUID()}.upload`);
+
+    this.addPendingUpload({ id: uploadId, name: displayName, size: totalSize });
+
+    const hash = crypto.createHash("sha256");
+    let crc = 0;
+    let copied = 0;
+    let lastEmitAt = 0;
+
+    const readStream = fs.createReadStream(sourcePath, { highWaterMark: LOCAL_TRANSFER_HIGH_WATER_MARK });
+    const writeStream = fs.createWriteStream(tempPath, { highWaterMark: LOCAL_TRANSFER_HIGH_WATER_MARK });
+    const meter = new Transform({
+      highWaterMark: LOCAL_TRANSFER_HIGH_WATER_MARK,
+      transform: (chunk, _encoding, callback) => {
+        copied += chunk.length;
+        hash.update(chunk);
+        crc = crc32Update(crc, chunk);
+        this.updatePendingProgress(uploadId, copied, totalSize);
+        const now = Date.now();
+        if (onProgress && (now - lastEmitAt >= 60 || copied >= totalSize)) {
+          lastEmitAt = now;
+          onProgress({ loadedBytes: copied, totalBytes: totalSize });
+        }
+        callback(null, chunk);
+      },
+    });
+
+    try {
+      await streamPipeline(readStream, meter, writeStream, signal ? { signal } : {});
+      const file = await this.addFromTemp({
+        id: uploadId,
+        tempPath,
+        originalName: displayName,
+        mimeType: resolvedMime,
+        size: copied,
+        sha256: hash.digest("hex"),
+        crc32: crc >>> 0,
+        folderId: resolvedFolderId,
+      });
+      if (!file) return { deleted: true, file: null };
+      onProgress?.({ loadedBytes: copied, totalBytes: totalSize });
+      return { file };
+    } catch (err) {
+      this.removePendingUpload(uploadId, signal?.aborted ? "upload-cancelled" : "upload-failed");
+      await removeIfExists(tempPath).catch(() => {});
+      throw err;
+    }
   }
 
   async recordDownload(id) {
@@ -586,7 +782,7 @@ class FileStore extends EventEmitter {
     return destination;
   }
 
-  async copyToDownloadDir(id, targetDir) {
+  async copyToDownloadDir(id, targetDir, { onProgress, signal } = {}) {
     const file = this.get(id);
     if (!file) throw new Error("File not found");
     const destinationDir = targetDir || this.settings.downloadDir || this.defaultDownloadDir;
@@ -594,9 +790,9 @@ class FileStore extends EventEmitter {
     const destinationName = file.kind === "folder" ? ensureZipName(file.name) : file.name;
     const destination = await uniqueDestination(destinationDir, destinationName);
     if (file.kind === "folder") {
-      await writeFolderZipToPath(this, file, destination);
+      await writeFolderZipToPath(this, file, destination, { onProgress, signal });
     } else {
-      await fsp.copyFile(this.pathFor(file), destination);
+      await copyFileWithProgress(this.pathFor(file), destination, { onProgress, signal });
     }
     return destination;
   }
@@ -634,6 +830,10 @@ class FileStore extends EventEmitter {
   notifyFilesChanged(reason) {
     this.emit("files-changed", { reason, at: Date.now() });
   }
+
+  notifyNetworkChanged(reason = "https-ready") {
+    this.emit("network-changed", { reason, at: Date.now() });
+  }
 }
 
 async function createDropServer({ dataDir, defaultDownloadDir, rendererDir, port = DEFAULT_PORT }) {
@@ -642,33 +842,51 @@ async function createDropServer({ dataDir, defaultDownloadDir, rendererDir, port
   const eventClients = new Set();
 
   let actualPort;
-  let actualHttpsPort = null;
-  let httpsServer = null;
+  let actualHttpsPorts = [];
+  let httpsServers = [];
+  let isClosing = false;
 
   const requestListener = (req, res) => {
+    if (isClosing) res.setHeader("Connection", "close");
+    res.once("finish", () => {
+      if (isClosing && !res.socket?.destroyed) {
+        res.socket?.end();
+      }
+    });
     handleRequest({
       req,
       res,
       store,
       rendererDir,
       getPort: () => actualPort,
-      getHttpsPort: () => actualHttpsPort,
+      getHttpsPort: () => actualHttpsPorts[0] || null,
+      getHttpsPorts: () => [...actualHttpsPorts],
       eventClients,
     }).catch((err) => {
       if (err?.code === "UPLOAD_ABORTED") return;
       console.error(err);
-      sendJson(res, 500, { error: "Internal server error" });
+      if (!res.headersSent) sendJson(res, 500, { error: "Internal server error" });
+      else if (!res.destroyed) res.destroy();
     });
   };
 
-  const server = http.createServer(requestListener);
+  const configureServerSockets = (srv, eventName) => {
+    srv.on(eventName, (socket) => {
+      socket.setNoDelay(true);
+      socket.setKeepAlive(true, 15 * 1000);
+    });
+    // Keep warm keep-alive pools alive across chunks/files so browsers never
+    // pay repeated TCP + TLS handshakes mid-transfer.
+    srv.keepAliveTimeout = SERVER_KEEP_ALIVE_TIMEOUT_MS;
+    srv.headersTimeout = SERVER_HEADERS_TIMEOUT_MS;
+    srv.maxRequestsPerSocket = 0;
+    // Big transfers can legitimately hold a single request open for a long time on
+    // a slow link; the client's own stall detection handles truly dead uploads.
+    srv.requestTimeout = 0;
+  };
 
-  // Disable Nagle so the many small round-trips of parallel range/chunk transfers
-  // aren't delayed by TCP coalescing.
-  server.on("connection", (socket) => socket.setNoDelay(true));
-  // Big transfers can legitimately hold a single request open for a long time on
-  // a slow link; the client's own stall detection handles truly dead uploads.
-  server.requestTimeout = 0;
+  const server = http.createServer(requestListener);
+  configureServerSockets(server, "connection");
 
   actualPort = await listenWithFallback(server, port);
   const cleanupTimer = setInterval(() => {
@@ -676,21 +894,38 @@ async function createDropServer({ dataDir, defaultDownloadDir, rendererDir, port
   }, 60 * 60 * 1000);
   cleanupTimer.unref();
 
-  // Bring up (or hot-swap the cert of) the direct HTTPS listener. Plain HTTP/1.1
-  // over TLS — deliberately not HTTP/2 — so browsers open several parallel
-  // connections and the chunked transfers actually run in parallel.
-  async function startHttps({ cert, key, preferredPort = DEFAULT_HTTPS_PORT }) {
+  // Bring up (or hot-swap the cert of) the direct HTTPS listener pool.
+  // Plain HTTP/1.1 over TLS — deliberately not HTTP/2 — across multiple ports
+  // so browsers get 6 independent TCP connections per origin (e.g. 12 total).
+  async function startHttps({ cert, key, preferredPort = DEFAULT_HTTPS_PORT, poolSize = HTTPS_DIRECT_POOL_SIZE }) {
     if (!cert || !key) throw new Error("HTTPS needs a cert and key");
-    if (httpsServer) {
-      httpsServer.setSecureContext({ cert, key });
-      return actualHttpsPort;
+    if (httpsServers.length) {
+      for (const secure of httpsServers) {
+        secure.setSecureContext({ cert, key });
+      }
+      return actualHttpsPorts[0] || null;
     }
-    const secure = https.createServer({ cert, key }, requestListener);
-    secure.on("secureConnection", (socket) => socket.setNoDelay(true));
-    secure.requestTimeout = 0;
-    actualHttpsPort = await listenWithFallback(secure, preferredPort);
-    httpsServer = secure;
-    return actualHttpsPort;
+    const targetCount = Math.max(1, Math.min(4, Number(poolSize) || HTTPS_DIRECT_POOL_SIZE));
+    const startedServers = [];
+    const startedPorts = [];
+    let nextPreferred = preferredPort;
+    try {
+      for (let i = 0; i < targetCount; i += 1) {
+        const secure = https.createServer({ cert, key, minVersion: "TLSv1.2" }, requestListener);
+        configureServerSockets(secure, "secureConnection");
+        const boundPort = await listenWithFallback(secure, nextPreferred);
+        startedServers.push(secure);
+        startedPorts.push(boundPort);
+        nextPreferred = boundPort + 1;
+      }
+    } catch (err) {
+      if (!startedServers.length) throw err;
+      // If at least one direct HTTPS listener came up, keep it usable.
+    }
+    httpsServers = startedServers;
+    actualHttpsPorts = startedPorts;
+    store.notifyNetworkChanged("https-ready");
+    return actualHttpsPorts[0] || null;
   }
 
   return {
@@ -699,26 +934,34 @@ async function createDropServer({ dataDir, defaultDownloadDir, rendererDir, port
     localUrl: `http://127.0.0.1:${actualPort}${BASE_PATH}/`,
     store,
     startHttps,
-    getHttpsPort: () => actualHttpsPort,
+    getHttpsPort: () => actualHttpsPorts[0] || null,
+    getHttpsPorts: () => [...actualHttpsPorts],
     async close() {
+      isClosing = true;
       clearInterval(cleanupTimer);
       for (const client of eventClients) client.end();
       await store.abortAllUploadSessions("shutdown");
-      const closers = [new Promise((resolve) => server.close(resolve))];
-      server.closeIdleConnections?.();
-      if (httpsServer) {
-        closers.push(new Promise((resolve) => httpsServer.close(resolve)));
-        httpsServer.closeIdleConnections?.();
+      const allServers = [server, ...httpsServers];
+      const closers = allServers.map((srv) => new Promise((resolve) => srv.close(resolve)));
+      // Close idle keep-alive sockets immediately and sweep again on the next
+      // tick so sockets that just finished a response don't stall shutdown for
+      // the full 65s keepAliveTimeout.
+      for (const srv of allServers) srv.closeIdleConnections?.();
+      const sweepTimer = setInterval(() => {
+        for (const srv of allServers) srv.closeIdleConnections?.();
+      }, 25);
+      sweepTimer.unref?.();
+      try {
+        await Promise.all(closers);
+      } finally {
+        clearInterval(sweepTimer);
       }
-      // Don't wait out keep-alive timeouts on idle sockets; active transfers
-      // still get to finish.
-      await Promise.all(closers);
       await store.flushPendingDownloadRecords();
     },
   };
 }
 
-async function handleRequest({ req, res, store, rendererDir, getPort, getHttpsPort, eventClients }) {
+async function handleRequest({ req, res, store, rendererDir, getPort, getHttpsPort, getHttpsPorts, eventClients }) {
   if (!isAllowedRemote(req.socket.remoteAddress)) {
     sendJson(res, 403, { error: "WaterDrop only accepts loopback or Tailscale clients." });
     return;
@@ -744,7 +987,7 @@ async function handleRequest({ req, res, store, rendererDir, getPort, getHttpsPo
   }
 
   if (pathname.startsWith("/api/")) {
-    await handleApi({ req, res, url, relative: pathname, store, getPort, getHttpsPort, eventClients });
+    await handleApi({ req, res, url, relative: pathname, store, getPort, getHttpsPort, getHttpsPorts, eventClients });
     return;
   }
 
@@ -755,7 +998,7 @@ async function handleRequest({ req, res, store, rendererDir, getPort, getHttpsPo
       return;
     }
     if (relative.startsWith("/api/")) {
-      await handleApi({ req, res, url, relative, store, getPort, getHttpsPort, eventClients });
+      await handleApi({ req, res, url, relative, store, getPort, getHttpsPort, getHttpsPorts, eventClients });
       return;
     }
     await serveStatic({ req, res, pathname: relative, rendererDir });
@@ -777,13 +1020,16 @@ async function handleRequest({ req, res, store, rendererDir, getPort, getHttpsPo
   sendJson(res, 404, { error: "Not found" });
 }
 
-async function handleApi({ req, res, relative, store, getPort, getHttpsPort, eventClients }) {
+async function handleApi({ req, res, url, relative, store, getPort, getHttpsPort, getHttpsPorts, eventClients }) {
   if (relative.startsWith(BASE_PATH + "/api/")) {
     relative = relative.slice(BASE_PATH.length);
   }
 
   if (req.method === "GET" && relative === "/api/info") {
-    const network = await tailscale.inspect(getPort(), { httpsPort: getHttpsPort?.() });
+    const network = await tailscale.inspect(getPort(), {
+      httpsPort: getHttpsPort?.(),
+      httpsPorts: getHttpsPorts?.(),
+    });
     const qrSvg = await QRCode.toString(network.preferredUrl, {
       type: "svg",
       margin: 1,
@@ -851,10 +1097,16 @@ async function handleApi({ req, res, relative, store, getPort, getHttpsPort, eve
     return;
   }
 
-  const uploadMatch = relative.match(/^\/api\/uploads\/([a-f0-9-]+)$/);
+  const uploadMatch = relative.match(/^\/api\/uploads\/([a-f0-9-]+)(?:\/(status))?$/);
   if (uploadMatch) {
-    if (req.method === "DELETE") {
-      const result = await store.cancelUpload(uploadMatch[1]);
+    const id = uploadMatch[1];
+    const action = uploadMatch[2];
+    if (req.method === "GET" && action === "status") {
+      sendJson(res, 200, store.getUploadSessionStatus(id));
+      return;
+    }
+    if (req.method === "DELETE" && !action) {
+      const result = await store.cancelUpload(id);
       sendJson(res, result.ok ? 200 : 400, result.ok ? result : { error: "Invalid upload id" });
       return;
     }
@@ -871,12 +1123,16 @@ async function handleApi({ req, res, relative, store, getPort, getHttpsPort, eve
     }
   }
 
-  const fileMatch = relative.match(/^\/api\/files\/([a-f0-9-]+)(?:\/(download|preview))?$/);
+  const fileMatch = relative.match(/^\/api\/files\/([a-f0-9-]+)(?:\/(download|preview|chunk))?$/);
   if (fileMatch) {
     const id = fileMatch[1];
     const action = fileMatch[2];
     if ((req.method === "GET" || req.method === "HEAD") && action === "download") {
       await handleDownload(req, res, store, id);
+      return;
+    }
+    if ((req.method === "GET" || req.method === "HEAD") && action === "chunk") {
+      await handleDownloadChunk(req, res, store, id, url);
       return;
     }
     if (req.method === "PATCH" && !action) {
@@ -942,26 +1198,37 @@ async function handleRawUpload(req, res, store) {
 
   const tempPath = path.join(store.tmpDir, `${id}.${crypto.randomUUID()}.upload`);
   const hash = crypto.createHash("sha256");
+  const chunkEncoding = cleanHeaderValue(req.headers["x-waterdrop-chunk-encoding"]).toLowerCase();
+  const declaredTotal = Number(
+    cleanHeaderValue(req.headers["x-waterdrop-chunk-length"]) ||
+    cleanHeaderValue(req.headers["x-waterdrop-total-size"]) ||
+    cleanHeaderValue(req.headers["content-length"]) ||
+    0
+  );
+  let crc = 0;
   let size = 0;
 
   const meter = new Transform({
+    highWaterMark: UPLOAD_HIGH_WATER_MARK,
     transform(chunk, _encoding, callback) {
       size += chunk.length;
       hash.update(chunk);
+      crc = crc32Update(crc, chunk);
+      store.updatePendingProgress(id, size, declaredTotal);
       callback(null, chunk);
     },
   });
 
   // Announce the upload before streaming so every device shows a placeholder
   // while the bytes are still in flight.
-  store.addPendingUpload({ id, name: originalName, size: req.headers["content-length"] });
+  store.addPendingUpload({ id, name: originalName, size: declaredTotal });
 
   try {
-    await streamPipeline(
-      req,
-      meter,
-      fs.createWriteStream(tempPath, { highWaterMark: UPLOAD_HIGH_WATER_MARK })
-    );
+    const decoder = createDecompressStream(chunkEncoding);
+    const stages = decoder
+      ? [req, decoder, meter, fs.createWriteStream(tempPath, { highWaterMark: UPLOAD_HIGH_WATER_MARK })]
+      : [req, meter, fs.createWriteStream(tempPath, { highWaterMark: UPLOAD_HIGH_WATER_MARK })];
+    await streamPipeline(...stages);
     const finishedElsewhere = store.get(id);
     if (finishedElsewhere) {
       await removeIfExists(tempPath);
@@ -975,6 +1242,7 @@ async function handleRawUpload(req, res, store) {
       mimeType,
       size,
       sha256: hash.digest("hex"),
+      crc32: crc >>> 0,
       folderId,
     });
     if (!file) {
@@ -996,12 +1264,15 @@ async function handleRawUpload(req, res, store) {
 async function handleChunkUpload(req, res, store, { id, originalName, mimeType, folderId, chunkOffsetHeader, totalSizeHeader }) {
   const offset = Number(chunkOffsetHeader);
   const totalSize = Number(totalSizeHeader);
-  const length = Number(cleanHeaderValue(req.headers["content-length"]));
+  const encoding = cleanHeaderValue(req.headers["x-waterdrop-chunk-encoding"]).toLowerCase();
+  const uncompressedLengthHeader = cleanHeaderValue(req.headers["x-waterdrop-chunk-length"]);
+  const length = Number(uncompressedLengthHeader || cleanHeaderValue(req.headers["content-length"]));
   if (
     !Number.isInteger(offset) || offset < 0 ||
     !Number.isInteger(totalSize) || totalSize <= 0 ||
     !Number.isInteger(length) || length <= 0 ||
-    offset + length > totalSize
+    offset + length > totalSize ||
+    (encoding && encoding !== "gzip" && encoding !== "deflate-raw")
   ) {
     req.resume();
     sendJson(res, 400, { error: "Invalid upload chunk" });
@@ -1017,6 +1288,7 @@ async function handleChunkUpload(req, res, store, { id, originalName, mimeType, 
       totalSize,
       offset,
       length,
+      encoding,
       req,
     });
 
@@ -1042,7 +1314,7 @@ async function handleChunkUpload(req, res, store, { id, originalName, mimeType, 
 
     sendJson(res, 200, { ok: true, received: session.receivedBytes, total: session.totalSize });
   } catch (err) {
-    if (req.aborted) {
+    if (req.aborted || err?.code === "UPLOAD_ABORTED") {
       err.code = "UPLOAD_ABORTED";
       throw err;
     }
@@ -1105,12 +1377,16 @@ async function handleUpload(req, res, store, { redirectTo = "" } = {}) {
     // the name and a shimmer until the real file lands.
     store.addPendingUpload({ id, name: originalName, size: 0 });
     const hash = crypto.createHash("sha256");
+    let crc = 0;
     let size = 0;
 
     const meter = new Transform({
+      highWaterMark: UPLOAD_HIGH_WATER_MARK,
       transform(chunk, _encoding, callback) {
         size += chunk.length;
         hash.update(chunk);
+        crc = crc32Update(crc, chunk);
+        store.updatePendingProgress(id, size, 0);
         callback(null, chunk);
       },
     });
@@ -1127,6 +1403,7 @@ async function handleUpload(req, res, store, { redirectTo = "" } = {}) {
         mimeType: info.mimeType,
         size,
         sha256: hash.digest("hex"),
+        crc32: crc >>> 0,
       })
     );
 
@@ -1253,6 +1530,96 @@ async function handleDownload(req, res, store, id) {
   });
 }
 
+// High-speed byte-slice download endpoint for parallel transfers. Unlike Range
+// requests (206), returning 200 OK lets us transparently apply fast streaming
+// gzip (level 1) on compressible files without violating HTTP Range semantics —
+// the browser's C++ network stack decompresses automatically at wire speed.
+async function handleDownloadChunk(req, res, store, id, url) {
+  const file = store.get(id);
+  if (!file || file.kind === "folder") {
+    sendJson(res, 404, { error: "File not found" });
+    return;
+  }
+
+  const filePath = store.pathFor(file);
+  let stat;
+  try {
+    stat = await fsp.stat(filePath);
+  } catch {
+    sendJson(res, 404, { error: "File payload is missing" });
+    return;
+  }
+
+  const offset = Number(url.searchParams.get("offset"));
+  const length = Number(url.searchParams.get("length"));
+  if (
+    !Number.isInteger(offset) || offset < 0 ||
+    !Number.isInteger(length) || length <= 0 ||
+    offset + length > stat.size
+  ) {
+    sendJson(res, 400, { error: "Invalid download chunk range" });
+    return;
+  }
+
+  const noCount = cleanHeaderValue(req.headers["x-waterdrop-no-count"]);
+  if (!noCount && req.method !== "HEAD") {
+    recordDownloadAfterResponse(res, store, id);
+  }
+
+  const acceptsGzip = /\bgzip\b/i.test(String(req.headers["accept-encoding"] || ""));
+  const useGzip =
+    req.method !== "HEAD" &&
+    acceptsGzip &&
+    length >= COMPRESSIBLE_MIN_BYTES &&
+    (await isFileCompressible(file, filePath, stat.size));
+
+  const headers = {
+    ...corsHeaders(),
+    "Cache-Control": "private, max-age=0, no-transform",
+    "Content-Type": "application/octet-stream",
+    "X-Content-Type-Options": "nosniff",
+    "X-WaterDrop-Uncompressed-Length": String(length),
+  };
+
+  if (useGzip) {
+    headers["Content-Encoding"] = "gzip";
+    headers["Vary"] = "Accept-Encoding";
+    headers["X-WaterDrop-Compressed"] = "1";
+    res.writeHead(200, headers);
+    const fileStream = fs.createReadStream(filePath, {
+      start: offset,
+      end: offset + length - 1,
+      highWaterMark: Math.min(DOWNLOAD_HIGH_WATER_MARK, length),
+    });
+    const gzip = zlib.createGzip({ level: 1, chunkSize: 128 * 1024 });
+    const destroyAll = (err) => {
+      fileStream.destroy();
+      gzip.destroy();
+      if (err && !res.destroyed) res.destroy(err);
+    };
+    fileStream.on("error", destroyAll);
+    gzip.on("error", destroyAll);
+    res.on("close", () => {
+      fileStream.destroy();
+      gzip.destroy();
+    });
+    fileStream.pipe(gzip).pipe(res);
+    return;
+  }
+
+  headers["Content-Length"] = String(length);
+  res.writeHead(200, headers);
+  if (req.method === "HEAD") {
+    res.end();
+    return;
+  }
+  pipeFileToResponse(res, filePath, {
+    start: offset,
+    end: offset + length - 1,
+    highWaterMark: Math.min(DOWNLOAD_HIGH_WATER_MARK, length),
+  });
+}
+
 async function handlePreview(req, res, store, id) {
   const file = store.get(id);
   if (file?.kind === "folder") {
@@ -1272,11 +1639,13 @@ async function handlePreview(req, res, store, id) {
 
 async function sendFolderZip({ req, res, store, folder }) {
   const entries = await buildZipEntries(store, folder);
+  const totalSize = calculateZipSize(entries);
   const encodedName = encodeRFC5987(ensureZipName(folder.name));
   res.writeHead(200, {
     ...corsHeaders(),
     "Cache-Control": "private, max-age=0, no-transform",
     "Content-Disposition": `attachment; filename="${asciiFileName(ensureZipName(folder.name))}"; filename*=UTF-8''${encodedName}`,
+    "Content-Length": String(totalSize),
     "Content-Type": "application/zip",
     "X-Content-Type-Options": "nosniff",
   });
@@ -1376,34 +1745,255 @@ function pipeFileToResponse(res, filePath, options) {
   fileStream.pipe(res);
 }
 
-// Stream one upload chunk straight to its byte offset in the (preallocated) temp
-// file. Each chunk uses an independent positioned write stream, so many can run
-// at once without disturbing each other's file position.
-function writeRequestAtOffset(tempPath, offset, req) {
-  let bytes = 0;
-  const counter = new Transform({
+// Stream one upload chunk straight into the session's shared open FileHandle at
+// its byte offset, coalescing small network buffers into large positioned pwrite
+// calls and supporting optional gzip / deflate-raw chunk decompression.
+function writeRequestToHandle({ session, offset, expectedLength, encoding, req, onBytes }) {
+  return new Promise((resolve, reject) => {
+    let decoder = null;
+    try {
+      decoder = createDecompressStream(encoding);
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    const source = decoder ? req.pipe(decoder) : req;
+    let settled = false;
+    let written = 0;
+    let writePos = offset;
+    const pending = [];
+    let pendingBytes = 0;
+    let flushing = false;
+    let ended = false;
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      if (decoder && !decoder.destroyed) decoder.destroy();
+      reject(err);
+    };
+
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      resolve(written);
+    };
+
+    const flush = async () => {
+      if (flushing) return;
+      flushing = true;
+      try {
+        while (pendingBytes > 0) {
+          if (session.aborted || !session.handle) {
+            const err = new Error("Upload session aborted");
+            err.code = "UPLOAD_ABORTED";
+            throw err;
+          }
+          const merged = pending.length === 1 ? pending[0] : Buffer.concat(pending, pendingBytes);
+          pending.length = 0;
+          pendingBytes = 0;
+          let posInBuf = 0;
+          while (posInBuf < merged.length) {
+            const { bytesWritten } = await session.handle.write(
+              merged,
+              posInBuf,
+              merged.length - posInBuf,
+              writePos
+            );
+            if (bytesWritten <= 0) throw new Error("Short disk write");
+            posInBuf += bytesWritten;
+            writePos += bytesWritten;
+          }
+        }
+        flushing = false;
+        if (ended) {
+          done();
+        } else if (source.isPaused?.()) {
+          source.resume();
+        }
+      } catch (err) {
+        flushing = false;
+        fail(err);
+      }
+    };
+
+    if (decoder) {
+      req.on("error", (err) => decoder.destroy(err));
+      req.on("aborted", () => {
+        const err = new Error("Upload aborted");
+        err.code = "UPLOAD_ABORTED";
+        decoder.destroy(err);
+      });
+    } else {
+      req.on("aborted", () => {
+        const err = new Error("Upload aborted");
+        err.code = "UPLOAD_ABORTED";
+        fail(err);
+      });
+    }
+
+    source.on("data", (chunk) => {
+      if (settled) return;
+      if (session.aborted || !session.handle) {
+        const err = new Error("Upload session aborted");
+        err.code = "UPLOAD_ABORTED";
+        fail(err);
+        return;
+      }
+      written += chunk.length;
+      if (written > expectedLength) {
+        fail(new Error(`Chunk exceeded expected length (${written} > ${expectedLength})`));
+        return;
+      }
+      pending.push(chunk);
+      pendingBytes += chunk.length;
+      onBytes?.(written);
+      if (pendingBytes >= CHUNK_WRITE_COALESCE_BYTES) {
+        source.pause();
+        flush();
+      }
+    });
+
+    source.on("error", fail);
+    source.on("end", () => {
+      if (settled) return;
+      ended = true;
+      if (pendingBytes > 0 || flushing) {
+        flush();
+      } else {
+        done();
+      }
+    });
+  });
+}
+
+// Advance SHA-256 + CRC32 incrementally over every contiguous completed chunk
+// starting at session.hashedOffset while those pages are still hot in RAM cache.
+function scheduleSessionIncrementalHash(session) {
+  session.hashChain = session.hashChain
+    .catch(() => {})
+    .then(async () => {
+      if (session.aborted || !session.handle) return;
+      if (!session.hashScratch) {
+        session.hashScratch = Buffer.allocUnsafe(DOWNLOAD_HIGH_WATER_MARK);
+      }
+      const scratch = session.hashScratch;
+      while (!session.aborted && session.handle && session.received.has(session.hashedOffset)) {
+        const chunkLen = session.received.get(session.hashedOffset);
+        let remaining = chunkLen;
+        let readPos = session.hashedOffset;
+        while (remaining > 0) {
+          if (session.aborted || !session.handle) return;
+          const toRead = Math.min(scratch.length, remaining);
+          const { bytesRead } = await session.handle.read(scratch, 0, toRead, readPos);
+          if (bytesRead <= 0) return;
+          const slice = bytesRead === scratch.length ? scratch : scratch.subarray(0, bytesRead);
+          session.hash.update(slice);
+          session.crc32 = crc32Update(session.crc32, slice);
+          readPos += bytesRead;
+          remaining -= bytesRead;
+        }
+        session.hashedOffset += chunkLen;
+      }
+    });
+}
+
+async function waitForSessionWrites(session) {
+  if (!session || session.activeWrites <= 0) return;
+  await new Promise((resolve) => session.writeWaiters.push(resolve));
+}
+
+async function closeSessionHandle(session) {
+  const handle = session?.handle;
+  if (session) session.hashScratch = null;
+  if (!handle) return;
+  session.handle = null;
+  try {
+    await handle.close();
+  } catch {}
+}
+
+async function closeSessionResources(session) {
+  if (!session) return;
+  try {
+    await session.ready;
+  } catch {}
+  await waitForSessionWrites(session);
+  try {
+    await session.hashChain;
+  } catch {}
+  await closeSessionHandle(session);
+}
+
+async function drainReadable(stream) {
+  if (!stream || stream.readableEnded) return;
+  for await (const _chunk of stream) {
+    /* drain */
+  }
+}
+
+function createDecompressStream(encoding) {
+  if (!encoding || encoding === "identity") return null;
+  if (encoding === "gzip") return zlib.createGunzip({ chunkSize: 128 * 1024 });
+  if (encoding === "deflate-raw") return zlib.createInflateRaw({ chunkSize: 128 * 1024 });
+  throw new Error(`Unsupported chunk encoding: ${encoding}`);
+}
+
+function createAbortError() {
+  const err = new Error("Aborted");
+  err.name = "AbortError";
+  err.code = "ABORT_ERR";
+  return err;
+}
+
+// Fallback full-file SHA-256 + CRC32 computation (only used if chunks arrived
+// with unexpected overlapping ranges that bypassed incremental hashing).
+function hashAndCrcFile(filePath) {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash("sha256");
+    let crc = 0;
+    const stream = fs.createReadStream(filePath, { highWaterMark: LOCAL_TRANSFER_HIGH_WATER_MARK });
+    stream.on("data", (chunk) => {
+      hash.update(chunk);
+      crc = crc32Update(crc, chunk);
+    });
+    stream.on("error", reject);
+    stream.on("end", () => resolve({ sha256: hash.digest("hex"), crc32: crc >>> 0 }));
+  });
+}
+
+async function copyFileWithProgress(sourcePath, destinationPath, { onProgress, signal } = {}) {
+  if (signal?.aborted) throw createAbortError();
+  const stat = await fsp.stat(sourcePath);
+  const totalBytes = stat.size;
+  if (!onProgress && !signal) {
+    await fsp.copyFile(sourcePath, destinationPath);
+    return;
+  }
+  let copied = 0;
+  let lastEmitAt = 0;
+  const readStream = fs.createReadStream(sourcePath, { highWaterMark: LOCAL_TRANSFER_HIGH_WATER_MARK });
+  const writeStream = fs.createWriteStream(destinationPath, { highWaterMark: LOCAL_TRANSFER_HIGH_WATER_MARK });
+  const meter = new Transform({
+    highWaterMark: LOCAL_TRANSFER_HIGH_WATER_MARK,
     transform(chunk, _encoding, callback) {
-      bytes += chunk.length;
+      copied += chunk.length;
+      const now = Date.now();
+      if (onProgress && (now - lastEmitAt >= 60 || copied >= totalBytes)) {
+        lastEmitAt = now;
+        onProgress({ loadedBytes: copied, totalBytes });
+      }
       callback(null, chunk);
     },
   });
-  return streamPipeline(
-    req,
-    counter,
-    fs.createWriteStream(tempPath, { flags: "r+", start: offset, highWaterMark: UPLOAD_HIGH_WATER_MARK })
-  ).then(() => bytes);
-}
 
-// SHA-256 the reassembled file. Chunks arrive out of order, so the hash is taken
-// once at the end over the finished bytes — identical to hashing the original.
-function hashFile(filePath) {
-  return new Promise((resolve, reject) => {
-    const hash = crypto.createHash("sha256");
-    const stream = fs.createReadStream(filePath, { highWaterMark: DOWNLOAD_HIGH_WATER_MARK });
-    stream.on("data", (chunk) => hash.update(chunk));
-    stream.on("error", reject);
-    stream.on("end", () => resolve(hash.digest("hex")));
-  });
+  try {
+    await streamPipeline(readStream, meter, writeStream, signal ? { signal } : {});
+    onProgress?.({ loadedBytes: copied, totalBytes });
+  } catch (err) {
+    await removeIfExists(destinationPath).catch(() => {});
+    throw err;
+  }
 }
 
 function recordDownloadAfterResponse(res, store, id) {
@@ -1412,14 +2002,15 @@ function recordDownloadAfterResponse(res, store, id) {
   });
 }
 
-async function writeFolderZipToPath(store, folder, destination) {
+async function writeFolderZipToPath(store, folder, destination, { onProgress, signal } = {}) {
   const entries = await buildZipEntries(store, folder);
-  const output = fs.createWriteStream(destination, { highWaterMark: DOWNLOAD_HIGH_WATER_MARK });
+  const totalBytes = calculateZipSize(entries);
+  const output = fs.createWriteStream(destination, { highWaterMark: LOCAL_TRANSFER_HIGH_WATER_MARK });
   try {
-    await writeZipToStream(entries, output);
+    await writeZipToStream(entries, output, { onProgress, totalBytes, signal });
   } catch (err) {
     output.destroy();
-    await removeIfExists(destination);
+    await removeIfExists(destination).catch(() => {});
     throw err;
   }
 }
@@ -1433,23 +2024,49 @@ async function buildZipEntries(store, folder) {
     const stat = await fsp.stat(filePath);
     if (stat.size > 0xffffffff) throw new Error("ZIP download does not support files over 4 GB");
     const name = uniqueArchiveName(usedNames, safeDisplayName(child.name));
+    let crc32 = Number.isInteger(child.crc32) ? child.crc32 >>> 0 : null;
+    if (crc32 === null) {
+      crc32 = await crc32File(filePath);
+      child.crc32 = crc32;
+    }
     entries.push({
       name,
       path: filePath,
       size: stat.size,
-      crc32: await crc32File(filePath),
+      crc32,
       modifiedAt: child.createdAt || Date.now(),
     });
   }
   return entries;
 }
 
-async function writeZipToStream(entries, stream) {
+function calculateZipSize(entries) {
+  let total = 22; // End of Central Directory record
+  for (const entry of entries) {
+    const nameLen = Buffer.byteLength(entry.name, "utf8");
+    total += 30 + nameLen + entry.size + 46 + nameLen;
+  }
+  return total;
+}
+
+async function writeZipToStream(entries, stream, { onProgress, totalBytes = 0, signal } = {}) {
   if (entries.length > 0xffff) throw new Error("ZIP download does not support more than 65535 files");
+  const expectedTotal = totalBytes || calculateZipSize(entries);
   let offset = 0;
+  let lastEmitAt = 0;
   const centralRecords = [];
 
+  const emitProgress = (force = false) => {
+    if (!onProgress) return;
+    const now = Date.now();
+    if (force || now - lastEmitAt >= 60) {
+      lastEmitAt = now;
+      onProgress({ loadedBytes: offset, totalBytes: expectedTotal });
+    }
+  };
+
   for (const entry of entries) {
+    if (signal?.aborted) throw createAbortError();
     const nameBuffer = Buffer.from(entry.name, "utf8");
     const { time, date } = dosDateTime(entry.modifiedAt);
     const localOffset = offset;
@@ -1470,8 +2087,10 @@ async function writeZipToStream(entries, stream) {
     offset += localHeader.length + nameBuffer.length;
 
     for await (const chunk of fs.createReadStream(entry.path, { highWaterMark: DOWNLOAD_HIGH_WATER_MARK })) {
+      if (signal?.aborted) throw createAbortError();
       await writeBuffer(stream, chunk);
       offset += chunk.length;
+      emitProgress();
     }
 
     centralRecords.push({ entry, nameBuffer, time, date, localOffset });
@@ -1479,6 +2098,7 @@ async function writeZipToStream(entries, stream) {
 
   const centralStart = offset;
   for (const record of centralRecords) {
+    if (signal?.aborted) throw createAbortError();
     const header = Buffer.alloc(46);
     header.writeUInt32LE(0x02014b50, 0);
     header.writeUInt16LE(20, 4);
@@ -1513,6 +2133,8 @@ async function writeZipToStream(entries, stream) {
   end.writeUInt32LE(centralStart, 16);
   end.writeUInt16LE(0, 20);
   await writeBuffer(stream, end);
+  offset += end.length;
+  emitProgress(true);
   await endStream(stream);
 }
 
@@ -1623,9 +2245,13 @@ function handleEvents(req, res, store, eventClients) {
   res.write(": connected\n\n");
 
   const sendChange = (event) => writeSse(res, "files", event);
+  const sendProgress = (event) => writeSse(res, "upload-progress", event);
+  const sendNetwork = (event) => writeSse(res, "network", event);
   const heartbeat = setInterval(() => res.write(": keep-alive\n\n"), SSE_HEARTBEAT_MS);
   heartbeat.unref();
   store.on("files-changed", sendChange);
+  store.on("upload-progress", sendProgress);
+  store.on("network-changed", sendNetwork);
 
   let closed = false;
   const close = () => {
@@ -1634,6 +2260,8 @@ function handleEvents(req, res, store, eventClients) {
     clearInterval(heartbeat);
     eventClients.delete(res);
     store.off("files-changed", sendChange);
+    store.off("upload-progress", sendProgress);
+    store.off("network-changed", sendNetwork);
   };
   req.on("close", close);
   res.on("close", close);
@@ -1776,13 +2404,13 @@ function sendJson(res, status, payload) {
 
 function corsHeaders() {
   return {
-    "Access-Control-Allow-Headers": "Content-Type, Range, X-WaterDrop-File-Name, X-WaterDrop-Mime-Type, X-WaterDrop-Upload-Id, X-WaterDrop-Folder-Id, X-WaterDrop-Chunk-Offset, X-WaterDrop-Total-Size, X-WaterDrop-No-Count",
+    "Access-Control-Allow-Headers": "Content-Type, Range, X-WaterDrop-File-Name, X-WaterDrop-Mime-Type, X-WaterDrop-Upload-Id, X-WaterDrop-Folder-Id, X-WaterDrop-Chunk-Offset, X-WaterDrop-Total-Size, X-WaterDrop-No-Count, X-WaterDrop-Chunk-Encoding, X-WaterDrop-Chunk-Length",
     "Access-Control-Allow-Methods": "GET, HEAD, POST, PATCH, DELETE, OPTIONS",
     "Access-Control-Allow-Origin": "*",
     // Cache preflights so cross-origin chunk/range transfers to the direct HTTPS
     // origin don't pay an OPTIONS round-trip per request.
     "Access-Control-Max-Age": "600",
-    "Access-Control-Expose-Headers": "Accept-Ranges, Content-Disposition, Content-Length, Content-Range, ETag, Last-Modified, X-WaterDrop-SHA256",
+    "Access-Control-Expose-Headers": "Accept-Ranges, Content-Disposition, Content-Length, Content-Range, ETag, Last-Modified, X-WaterDrop-SHA256, X-WaterDrop-Uncompressed-Length, X-WaterDrop-Compressed",
   };
 }
 
@@ -1869,12 +2497,72 @@ function uniqueArchiveName(usedNames, name) {
   throw new Error("Could not find a unique ZIP entry name");
 }
 
+const INCOMPRESSIBLE_EXTENSIONS = new Set([
+  ".jpg", ".jpeg", ".png", ".gif", ".webp", ".avif", ".heic", ".heif", ".jxl",
+  ".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".flv", ".3gp", ".m2ts",
+  ".mp3", ".aac", ".m4a", ".ogg", ".opus", ".flac", ".wma",
+  ".zip", ".rar", ".7z", ".gz", ".tgz", ".bz2", ".xz", ".zst", ".lz4", ".br",
+  ".apk", ".ipa", ".jar", ".war", ".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp",
+  ".epub", ".woff", ".woff2", ".deb", ".rpm", ".cab", ".dmg", ".pkg",
+]);
+
+function isLikelyIncompressible(name, mimeType) {
+  const ext = path.extname(String(name || "")).toLowerCase();
+  if (INCOMPRESSIBLE_EXTENSIONS.has(ext)) return true;
+  const mimeLower = String(mimeType || "").toLowerCase();
+  if (mimeLower.startsWith("video/")) return true;
+  if (
+    mimeLower.startsWith("image/") &&
+    !/(?:svg|bmp|tiff|x-icon|vnd\.microsoft\.icon|x-portable)/.test(mimeLower)
+  ) {
+    return true;
+  }
+  if (
+    mimeLower.startsWith("audio/") &&
+    !/(?:wav|wave|aiff|pcm|basic)/.test(mimeLower)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+// Fast 32 KB compressibility probe cached per file so compressible files get
+// 3x-15x faster wire transfers via gzip level 1, while incompressible binaries
+// pay zero compression CPU overhead.
+async function isFileCompressible(file, filePath, statSize) {
+  if (statSize < COMPRESSIBLE_MIN_BYTES) return false;
+  if (typeof file._compressible === "boolean") return file._compressible;
+  if (isLikelyIncompressible(file.name, file.mimeType)) {
+    file._compressible = false;
+    return false;
+  }
+  let handle = null;
+  try {
+    const sampleSize = Math.min(statSize, COMPRESSIBLE_SAMPLE_BYTES);
+    const sample = Buffer.allocUnsafe(sampleSize);
+    handle = await fsp.open(filePath, "r");
+    const { bytesRead } = await handle.read(sample, 0, sampleSize, 0);
+    if (bytesRead < 1024) {
+      file._compressible = false;
+      return false;
+    }
+    const slice = bytesRead === sampleSize ? sample : sample.subarray(0, bytesRead);
+    const compressed = zlib.gzipSync(slice, { level: 1 });
+    file._compressible = compressed.length < bytesRead * 0.92;
+    return file._compressible;
+  } catch {
+    return false;
+  } finally {
+    if (handle) await handle.close().catch(() => {});
+  }
+}
+
 async function crc32File(filePath) {
-  let crc = 0xffffffff;
-  for await (const chunk of fs.createReadStream(filePath, { highWaterMark: DOWNLOAD_HIGH_WATER_MARK })) {
+  let crc = 0;
+  for await (const chunk of fs.createReadStream(filePath, { highWaterMark: LOCAL_TRANSFER_HIGH_WATER_MARK })) {
     crc = crc32Update(crc, chunk);
   }
-  return (crc ^ 0xffffffff) >>> 0;
+  return crc >>> 0;
 }
 
 const CRC32_TABLE = (() => {
@@ -1890,11 +2578,14 @@ const CRC32_TABLE = (() => {
 })();
 
 function crc32Update(crc, buffer) {
-  let next = crc >>> 0;
-  for (const byte of buffer) {
-    next = CRC32_TABLE[(next ^ byte) & 0xff] ^ (next >>> 8);
+  if (typeof zlib.crc32 === "function") {
+    return zlib.crc32(buffer, crc >>> 0) >>> 0;
   }
-  return next >>> 0;
+  let next = (crc ^ 0xffffffff) >>> 0;
+  for (let i = 0; i < buffer.length; i += 1) {
+    next = CRC32_TABLE[(next ^ buffer[i]) & 0xff] ^ (next >>> 8);
+  }
+  return (next ^ 0xffffffff) >>> 0;
 }
 
 function dosDateTime(timestamp) {

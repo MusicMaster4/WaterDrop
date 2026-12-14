@@ -1,5 +1,11 @@
 "use strict";
 
+// Give libuv enough worker threads so 12+ parallel chunk writes, zlib streams,
+// and SHA-256 hashing never serialize behind the default 4-thread pool.
+if (!process.env.UV_THREADPOOL_SIZE) {
+  process.env.UV_THREADPOOL_SIZE = "16";
+}
+
 const { app, BrowserWindow, Menu, Tray, clipboard, dialog, ipcMain, nativeImage, shell } = require("electron");
 const path = require("path");
 const fs = require("fs");
@@ -116,16 +122,21 @@ async function startServer() {
 }
 
 let httpsRenewTimer = null;
+let httpsRetryTimer = null;
+let httpsRetryAttempt = 0;
+const activeNativeTransfers = new Map();
 
-// Stand up the direct HTTPS listener with a Tailscale-issued cert so phones can
-// open several parallel connections straight to this process. Best-effort: if
-// the tailnet has no HTTPS certs, we quietly keep using Serve. `tailscale cert`
-// reuses a still-valid cert, so re-running it is cheap and doubles as renewal.
+// Stand up the direct HTTPS listener pool with a Tailscale-issued cert so phones
+// can open parallel HTTP/1.1 connections straight to this process. Best-effort:
+// if Tailscale isn't ready yet at boot, retry with gentle backoff until up.
 async function autoEnableDirectHttps() {
   try {
-    if (!dropServer?.startHttps) return;
+    if (!dropServer?.startHttps) return false;
     const state = await tailscale.status();
-    if (!state.running || !state.loggedIn || !state.dnsName) return;
+    if (!state.running || !state.loggedIn || !state.dnsName) {
+      scheduleHttpsRetry();
+      return false;
+    }
     const certDir = path.join(app.getPath("userData"), "certs");
     await fs.promises.mkdir(certDir, { recursive: true });
     const certPath = path.join(certDir, `${state.dnsName}.crt`);
@@ -133,22 +144,50 @@ async function autoEnableDirectHttps() {
     const result = await tailscale.provisionCert(state.dnsName, certPath, keyPath);
     if (!result.ok) {
       logDiagnostic("direct https cert unavailable", result.message);
-      return;
+      scheduleHttpsRetry();
+      return false;
     }
     const [cert, key] = await Promise.all([
       fs.promises.readFile(certPath),
       fs.promises.readFile(keyPath),
     ]);
     await dropServer.startHttps({ cert, key });
+    httpsRetryAttempt = 0;
+    if (httpsRetryTimer) {
+      clearTimeout(httpsRetryTimer);
+      httpsRetryTimer = null;
+    }
+    return true;
   } catch (err) {
     logDiagnostic("direct https enable error", err);
+    scheduleHttpsRetry();
+    return false;
   }
+}
+
+function scheduleHttpsRetry() {
+  if (isQuitting || !dropServer || dropServer.getHttpsPort?.() || httpsRetryTimer) return;
+  const delays = [10_000, 20_000, 45_000, 120_000];
+  const delay = delays[Math.min(httpsRetryAttempt, delays.length - 1)];
+  httpsRetryAttempt += 1;
+  httpsRetryTimer = setTimeout(() => {
+    httpsRetryTimer = null;
+    autoEnableDirectHttps();
+  }, delay);
+  httpsRetryTimer.unref?.();
 }
 
 function scheduleHttpsRenewal() {
   if (httpsRenewTimer) return;
   httpsRenewTimer = setInterval(() => autoEnableDirectHttps(), 12 * 60 * 60 * 1000);
   httpsRenewTimer.unref?.();
+}
+
+function emitTransferProgress(payload) {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  try {
+    mainWindow.webContents.send("waterdrop:transfer-progress", payload);
+  } catch {}
 }
 
 async function createWindow() {
@@ -244,7 +283,10 @@ function wireIpc() {
       dataDir: dropServer.store.dataDir,
       downloadDir: dropServer.store.settings.downloadDir,
     },
-    network: await tailscale.inspect(dropServer.port),
+    network: await tailscale.inspect(dropServer.port, {
+      httpsPort: dropServer.getHttpsPort?.(),
+      httpsPorts: dropServer.getHttpsPorts?.(),
+    }),
   }));
 
   ipcMain.handle("waterdrop:set-settings", async (_event, patch) => {
@@ -282,13 +324,75 @@ function wireIpc() {
     return { ok: true, downloadDir, settings: dropServer.store.settings };
   });
 
-  ipcMain.handle("waterdrop:save-file", async (_event, id) => {
+  ipcMain.handle("waterdrop:save-file", async (_event, id, transferId = "") => {
+    const controller = transferId ? new AbortController() : null;
+    if (controller) activeNativeTransfers.set(transferId, controller);
     try {
-      const destination = await dropServer.store.copyToDownloadDir(id);
+      const destination = await dropServer.store.copyToDownloadDir(id, null, {
+        signal: controller?.signal,
+        onProgress: transferId
+          ? ({ loadedBytes, totalBytes }) =>
+              emitTransferProgress({
+                transferId,
+                kind: "download",
+                loadedBytes,
+                totalBytes,
+              })
+          : undefined,
+      });
       return { ok: true, destination };
     } catch (err) {
+      if (err?.name === "AbortError" || err?.code === "ABORT_ERR") {
+        return { ok: false, aborted: true, message: "Download cancelled" };
+      }
       return { ok: false, message: err.message };
+    } finally {
+      if (transferId) activeNativeTransfers.delete(transferId);
     }
+  });
+
+  ipcMain.handle("waterdrop:import-file", async (_event, payload = {}) => {
+    const { id, filePath, name, mimeType, folderId } = payload || {};
+    if (!filePath || typeof filePath !== "string") {
+      return { ok: false, message: "Missing local file path" };
+    }
+    const transferId = id || "";
+    const controller = transferId ? new AbortController() : null;
+    if (controller) activeNativeTransfers.set(transferId, controller);
+    try {
+      const result = await dropServer.store.importFromLocalPath({
+        id: transferId,
+        sourcePath: filePath,
+        originalName: name,
+        mimeType,
+        folderId,
+        signal: controller?.signal,
+        onProgress: transferId
+          ? ({ loadedBytes, totalBytes }) =>
+              emitTransferProgress({
+                transferId,
+                kind: "upload",
+                loadedBytes,
+                totalBytes,
+              })
+          : undefined,
+      });
+      return { ok: true, ...result };
+    } catch (err) {
+      if (err?.name === "AbortError" || err?.code === "ABORT_ERR") {
+        return { ok: false, aborted: true, message: "Upload cancelled" };
+      }
+      return { ok: false, message: err.message || "Import failed" };
+    } finally {
+      if (transferId) activeNativeTransfers.delete(transferId);
+    }
+  });
+
+  ipcMain.handle("waterdrop:cancel-transfer", async (_event, transferId) => {
+    const controller = activeNativeTransfers.get(transferId);
+    if (!controller) return { ok: false };
+    controller.abort();
+    return { ok: true };
   });
 
   ipcMain.on("waterdrop:start-file-drag", (event, id) => {
@@ -344,7 +448,13 @@ function wireIpc() {
   // reflects the user installing/connecting Tailscale while it is open.
   ipcMain.handle("waterdrop:tailscale-status", async () => {
     try {
-      return { ok: true, status: await tailscale.inspect(dropServer.port) };
+      return {
+        ok: true,
+        status: await tailscale.inspect(dropServer.port, {
+          httpsPort: dropServer.getHttpsPort?.(),
+          httpsPorts: dropServer.getHttpsPorts?.(),
+        }),
+      };
     } catch (err) {
       return { ok: false, message: err.message || "Could not read Tailscale status" };
     }
@@ -401,6 +511,12 @@ app.on("window-all-closed", () => {
 
 app.on("before-quit", async (event) => {
   isQuitting = true;
+  if (httpsRetryTimer) {
+    clearTimeout(httpsRetryTimer);
+    httpsRetryTimer = null;
+  }
+  for (const controller of activeNativeTransfers.values()) controller.abort();
+  activeNativeTransfers.clear();
   serveSupervisor.stop();
   if (!dropServer) return;
   event.preventDefault();
