@@ -11,7 +11,7 @@
 
 <p align="center">
   <b>Private AirDrop-style file sharing for your Tailscale network.</b><br />
-  Drop files on your PC, scan a QR code with your phone, and download them from a private shelf. No cloud storage, no public links, no account.
+  Drop files on your PC, scan a QR code with your phone, and download them from a private shelf. The shelf stays private. You can also create a temporary external link for one file.
 </p>
 
 ## What WaterDrop Does
@@ -124,15 +124,27 @@ tailscale serve --bg --yes --set-path /drop http://127.0.0.1:<port>
 
 On desktop, file cards can also be dragged out of WaterDrop into another folder or app.
 
+## Links and video previews
+
+Send an HTTP or HTTPS address as text. Tap its card to open it in your browser, or use Copy to get the address. The original text is still available through Save or Download. WaterDrop does not fetch web addresses to build previews.
+
+The PC samples 30 frames across each supported video and sends a single JPEG sheet to the shelf. The app cycles through the frames every 250 ms. Videos that Chromium cannot decode keep a generic video icon and remain downloadable.
+
+## External links
+
+Choose **Share file → Create external link** on the PC or **⋮ → Share external link → Create link** on Android. Keep the PC awake and WaterDrop running. Initial setup can take several seconds. Use **Copy Tailscale link** for private transfers.
+
+- Each external link allows one visit by default. Adjust **Settings → External link visits** on either device to allow 1–100 visits on new links. The PC stores this setting.
+- Anyone with the full link can use it. Opening the page with JavaScript enabled consumes a visit and grants one download for up to ten minutes. Reloading, link scanners that run JavaScript, or an interrupted transfer can use up the link. Ordinary metadata previews do not. Send a new link when needed.
+- Links expire after 24 hours or when the file expires, whichever comes first. Revoking links for the file, deleting it, stopping WaterDrop or losing the tunnel invalidates unused visits and download tickets. Revocation cannot recover bytes already sent or stop an approved stream.
+- Sharing uses a temporary [Cloudflare Quick Tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/do-more-with-tunnels/trycloudflare/) to a separate loopback HTTPS listener. It has no shelf routes. Cloudflare terminates HTTPS and can see the transfer. This is not end-to-end encryption. Quick Tunnels have no uptime guarantee. Use Tailscale for sensitive material.
+
 ## Privacy Model
 
-WaterDrop is designed for private, short-lived handoff, not public file hosting.
-
-- The server accepts loopback and Tailscale client addresses only.
-- Files stay on your machine.
-- No external WaterDrop server, account, analytics, or cloud storage is used.
-- The QR code and `/drop/` link should only be shared with people you trust on your tailnet.
-- Files expire after 7 days, and the shelf can be cleared manually at any time.
+- The private shelf accepts loopback and Tailscale client addresses. Restrict access to trusted devices with Tailscale ACLs. Clients with shelf access can manage files, create links and change the visit limit.
+- Files stay on the PC until deleted or expired (seven days by default). External transfers stream from the PC without uploading a stored copy to a hosting service.
+- Keep the pairing QR and shelf address private. Creating an external link leaves Tailscale Serve unchanged.
+- Windows builds fetch the pinned cloudflared binary and its license from upstream and verify their SHA-256 digests. The app starts the tunnel only on explicit sharing and stops it after the last link, ticket and transfer are gone.
 
 ## Updates
 

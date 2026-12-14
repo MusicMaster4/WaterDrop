@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- WaterDrop connects directly to the user's PC over Tailscale's WireGuard
+         encrypted tunnel (http://<tailnet-ip>:41737/drop/) with zero TLS
+         double-encryption or Tailscale Serve proxy overhead. GitHub update
+         endpoints are strictly hardcoded HTTPS. -->
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

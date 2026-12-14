@@ -4,6 +4,7 @@ const assert = require("node:assert/strict");
 const http = require("node:http");
 const test = require("node:test");
 const {
+  buildPairUrl,
   findServeHandler,
   probeLocalOrigin,
   proxyTargetsPort,
@@ -59,4 +60,23 @@ test("local origin probe rejects an aborted page response", async () => {
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
+});
+
+test("buildPairUrl encodes direct Tailnet endpoint and fallbacks for Android pairing", () => {
+  const uri = buildPairUrl({
+    directUrl: "http://100.64.10.20:41737/drop/",
+    httpsDirectUrls: ["https://pc.tail.ts.net:41843/drop/", "https://pc.tail.ts.net:41844/drop/"],
+    serveUrl: "https://pc.tail.ts.net/drop/",
+    dnsName: "pc.tail.ts.net",
+  });
+  assert.ok(uri.startsWith("waterdrop://pair?"));
+  const parsed = new URL(uri);
+  assert.equal(parsed.searchParams.get("name"), "pc");
+  assert.equal(parsed.searchParams.get("direct"), "http://100.64.10.20:41737/drop/");
+  assert.equal(
+    parsed.searchParams.get("https"),
+    "https://pc.tail.ts.net:41843/drop/,https://pc.tail.ts.net:41844/drop/"
+  );
+  assert.equal(parsed.searchParams.get("serve"), "https://pc.tail.ts.net/drop/");
+  assert.equal(buildPairUrl({}), null);
 });

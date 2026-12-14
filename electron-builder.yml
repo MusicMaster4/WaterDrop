@@ -25,3 +25,6 @@ publish:
     owner: MusicMaster4
     repo: WaterDrop
     releaseType: release
+extraResources:
+  - from: build/tunnel
+    to: tunnel

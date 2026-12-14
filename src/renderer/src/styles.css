@@ -103,6 +103,9 @@ body::before {
 .danger {
   color: var(--danger);
 }
+.ok-text {
+  color: var(--ok);
+}
 .tabnum {
   font-variant-numeric: tabular-nums;
 }
@@ -1076,6 +1079,7 @@ body::before {
   object-position: center center;
 }
 .file-preview-video {
+  position: absolute;
   pointer-events: none;
 }
 .file-preview-pdf {
@@ -1961,6 +1965,25 @@ body::before {
 .onb-note {
   margin: 14px 0 0;
 }
+.onb-pair-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 16px;
+  align-items: center;
+}
+.onb-qr-frame {
+  width: 196px;
+  margin: 0 auto;
+}
+.onb-pair-info {
+  min-width: 0;
+}
+@media (min-width: 640px) {
+  .onb-pair-grid {
+    grid-template-columns: 204px minmax(0, 1fr);
+    gap: 20px;
+  }
+}
 
 /* Phone step */
 .onb-phone-steps {
@@ -2162,3 +2185,22 @@ body::before {
   background: #101014;
   color: var(--text);
 }
+
+.visit-limit { width: 76px; }
+.share-dialog {
+  padding: 0;
+  width: min(410px, 92vw);
+  color: var(--text);
+  background: var(--panel-solid);
+  border: 1px solid var(--line-strong);
+  border-radius: 16px;
+  box-shadow: 0 24px 80px #000a;
+}
+.share-dialog::backdrop { background: #000b; }
+.share-dialog .preview-head { padding: 18px; }
+.share-dialog .file-name { font-weight: 400; color: var(--silver); margin-top: 5px; }
+.share-options { padding: 18px; display: grid; gap: 12px; grid-template-columns: minmax(0, 1fr); }
+.share-options p { margin: 0; color: var(--silver); }
+.share-options .small { text-align: center; color: var(--silver); }
+.share-options .btn { white-space: normal; }
+.share-url { color: var(--text); background: var(--bg); border: 1px solid var(--line); padding: 10px; border-radius: 8px; }

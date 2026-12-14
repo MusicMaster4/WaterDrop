@@ -1,0 +1,148 @@
+"use strict";
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const http = require("node:http");
+const fs = require("node:fs/promises");
+const os = require("node:os");
+const path = require("node:path");
+const { once } = require("node:events");
+const { createDropServer } = require("../src/server/dropServer");
+const { webLink } = require("../src/server/content");
+
+const headers = { "X-WaterDrop-Share": "1" };
+
+async function setup(t) {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wd-share-"));
+  let gateway;
+  let renders = 0;
+  const server = await createDropServer({
+    dataDir: root, rendererDir: root, port: 48921,
+    connectTunnel: async (handle, lost, signal) => {
+      gateway = http.createServer(handle).listen(0, "127.0.0.1");
+      await once(gateway, "listening");
+      signal.addEventListener("abort", () => gateway.close());
+      return { origin: "http://127.0.0.1:" + gateway.address().port };
+    },
+    renderFrames: async () => {
+      renders++;
+      return Buffer.from("frames");
+    },
+  });
+  t.after(async () => {
+    await server.close();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const api = (route, options) => fetch(server.localUrl + "api/" + route, options);
+  async function upload(body, name = "hello.txt", type = "text/plain") {
+    const res = await api("files/raw", { method: "POST", body, headers: {
+      "X-WaterDrop-File-Name": encodeURIComponent(name), "X-WaterDrop-Mime-Type": type,
+    } });
+    return (await res.json()).files[0];
+  }
+  const share = async id => new URL((await (await api("shares/" + id, { method: "POST", headers })).json()).url);
+  return { api, upload, share, server, renders: () => renders };
+}
+
+function claim(link) {
+  return fetch(link.origin + "/claim", { method: "POST", body: link.hash.slice(1), headers: { Origin: link.origin } });
+}
+function download(link, ticket, extra = {}) {
+  return fetch(link.origin + "/download", {
+    method: "POST", body: new URLSearchParams({ ticket }), headers: { Origin: link.origin, ...extra },
+  });
+}
+
+test("link cards preserve text, show canonical destinations and reject unsafe schemes", async t => {
+  const { upload, api } = await setup(t);
+  for (const bad of ["javascript:alert(1)", "file:///test", "https://foo@other.test", "https://", "https://foo\\a", "https://a.test x"]) {
+    assert.equal(webLink(bad), null);
+  }
+  const text = "Example title\n\nHTTPS://example.org/a?q=1#demo\n";
+  const file = await upload(text);
+  assert.equal(file.linkUrl, "https://example.org/a?q=1#demo");
+  assert.equal((await (await api("files")).json()).files[0].linkUrl, file.linkUrl);
+  assert.equal(await (await api("files/" + file.id + "/preview")).text(), text);
+  assert.equal((await upload("regular text")).linkUrl, undefined);
+  assert.equal((await upload("https://a.test\nhttps://b.test")).linkUrl, undefined);
+  assert.equal((await upload("https://a.test/" + "z".repeat(8192))).linkUrl, undefined);
+});
+
+test("the gateway has no shelf routes and spends one access and one ticket atomically", async t => {
+  const { upload, share, api } = await setup(t);
+  const file = await upload("actual payload", "música.txt");
+  const route = "shares/" + file.id;
+  assert.equal((await api(route, { method: "POST" })).status, 403);
+  assert.equal((await api(route, { method: "POST", headers: { ...headers, Origin: "https://outside.test" } })).status, 403);
+  const link = await share(file.id);
+  const landing = await fetch(link);
+  assert.equal(landing.status, 200);
+  assert.match(landing.headers.get("cache-control"), /no-store/);
+  assert.match(landing.headers.get("content-security-policy"), /frame-ancestors 'none'/);
+  assert.doesNotMatch(await landing.text(), /música|actual payload/);
+  for (const route of ["/api/files", "/drop/", "/drop/api/files", "/download", "/claim"]) {
+    assert.equal((await fetch(link.origin + route)).status, 404);
+  }
+  const results = await Promise.all(Array.from({ length: 12 }, () => claim(link)));
+  assert.equal(results.filter(r => r.status === 410).length, 11);
+  const { ticket, name } = await results.find(r => r.ok).json();
+  assert.equal(name, file.name);
+  assert.equal((await download(link, ticket, { Range: "bytes=0-1" })).status, 404);
+  assert.equal((await download(link, ticket, { Origin: "https://other.test" })).status, 404);
+  const attempts = await Promise.all([download(link, ticket), download(link, ticket)]);
+  assert.equal(attempts.filter(r => r.status === 410).length, 1);
+  const ok = attempts.find(r => r.ok);
+  assert.match(ok.headers.get("content-disposition"), /^attachment;/);
+  assert.equal(await ok.text(), "actual payload");
+});
+
+test("saved limits apply only to new links, and revocation/deletion invalidate outstanding tickets", async t => {
+  const { api, upload, share, server } = await setup(t);
+  const file = await upload("bytes");
+  const first = await share(file.id);
+  const limit = value => api("shares/limit", { method: "PATCH", headers, body: JSON.stringify({ limit: value }) });
+  for (const value of [0, -1, 1.5, 101, "4"]) assert.equal((await limit(value)).status, 400);
+  assert.equal((await limit(2)).status, 200);
+  assert.equal(JSON.parse(await fs.readFile(server.store.settingsPath, "utf8")).shareLimit, 2);
+  const second = await share(file.id);
+  assert.notEqual(first.hash, second.hash);
+  const { ticket } = await (await claim(first)).json();
+  assert.equal((await claim(first)).status, 410);
+  assert.equal((await claim(second)).status, 200);
+  assert.equal((await claim(second)).status, 200);
+  assert.equal((await claim(second)).status, 410);
+  const third = await share(file.id);
+  await api("shares/" + file.id, { method: "DELETE", headers });
+  assert.equal((await claim(third)).status, 410);
+  assert.equal((await download(first, ticket)).status, 410);
+  const last = await share(file.id);
+  const data = await (await claim(last)).json();
+  await api("files/" + file.id, { method: "DELETE" });
+  assert.equal((await download(last, data.ticket)).status, 410);
+  assert.equal((await claim(last)).status, 410);
+});
+
+test("video sheets are generated once per file and never count as downloads", async t => {
+  const { api, upload, renders } = await setup(t);
+  const file = await upload("video", "test.mp4", "application/octet-stream");
+  assert.equal(file.mimeType, "video/mp4");
+  const route = "files/" + file.id + "/frames";
+  const result = await Promise.all([api(route), api(route)]);
+  assert.equal(renders(), 1);
+  assert.equal(await result[0].text(), "frames");
+  assert.equal((await (await api("files")).json()).files[0].downloads, 0);
+  await api("files/" + file.id, { method: "DELETE" });
+  assert.equal((await api(route)).status, 404);
+});
+
+test("expired files invalidate both unopened links and active reservations", async t => {
+  const { api, upload, share, server } = await setup(t);
+  const file = await upload("expires");
+  const link = await share(file.id);
+  const spare = await share(file.id);
+  const { ticket } = await (await claim(link)).json();
+  server.store.get(file.id).expiresAt = Date.now() - 1;
+  assert.equal((await claim(spare)).status, 410);
+  assert.equal((await download(link, ticket)).status, 410);
+  assert.equal((await api("shares/" + file.id, { method: "POST", headers })).status, 404);
+});
