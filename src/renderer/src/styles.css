@@ -103,6 +103,9 @@ body::before {
 .danger {
   color: var(--danger);
 }
+.ok-text {
+  color: var(--ok);
+}
 .tabnum {
   font-variant-numeric: tabular-nums;
 }
@@ -1960,6 +1963,25 @@ body::before {
 }
 .onb-note {
   margin: 14px 0 0;
+}
+.onb-pair-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 16px;
+  align-items: center;
+}
+.onb-qr-frame {
+  width: 196px;
+  margin: 0 auto;
+}
+.onb-pair-info {
+  min-width: 0;
+}
+@media (min-width: 640px) {
+  .onb-pair-grid {
+    grid-template-columns: 204px minmax(0, 1fr);
+    gap: 20px;
+  }
 }
 
 /* Phone step */

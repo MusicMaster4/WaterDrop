@@ -3,6 +3,7 @@
 const { execFile } = require("child_process");
 const fs = require("fs");
 const http = require("http");
+const os = require("os");
 
 const CANDIDATES = {
   win32: [
@@ -153,6 +154,19 @@ function probeLocalOrigin(port, timeout = 2500) {
   });
 }
 
+function buildPairUrl({ directUrl, httpsDirectUrls = [], serveUrl, dnsName, hostName }) {
+  const endpoints = [directUrl, ...httpsDirectUrls, serveUrl].filter(Boolean);
+  if (!endpoints.length) return null;
+  const params = new URLSearchParams();
+  params.set("v", "1");
+  const label = (dnsName ? dnsName.split(".")[0] : "") || hostName || os.hostname() || "WaterDrop PC";
+  params.set("name", label);
+  if (directUrl) params.set("direct", directUrl);
+  if (httpsDirectUrls.length) params.set("https", httpsDirectUrls.join(","));
+  if (serveUrl) params.set("serve", serveUrl);
+  return `waterdrop://pair?${params.toString()}`;
+}
+
 async function inspect(port, { httpsPort, httpsPorts } = {}) {
   const ts = await status();
   const serve = await serveStatus();
@@ -165,6 +179,7 @@ async function inspect(port, { httpsPort, httpsPorts } = {}) {
   const serveUrl = ts.dnsName ? `https://${ts.dnsName}/drop/` : null;
   const directUrl = ts.tailnetIp ? `http://${ts.tailnetIp}:${port}/drop/` : null;
   const localUrl = `http://127.0.0.1:${port}/drop/`;
+  const hostName = (ts.dnsName ? ts.dnsName.split(".")[0] : "") || os.hostname() || "WaterDrop PC";
   // Direct HTTPS listeners (own Tailscale cert) on multiple ports give phones
   // 6 independent HTTP/1.1 TCP connections per origin (e.g. 12 total).
   const resolvedHttpsPorts = Array.isArray(httpsPorts) && httpsPorts.length
@@ -176,9 +191,20 @@ async function inspect(port, { httpsPort, httpsPorts } = {}) {
     ? resolvedHttpsPorts.map((p) => `https://${ts.dnsName}:${p}/drop/`)
     : [];
   const httpsDirectUrl = httpsDirectUrls[0] || null;
+  // Native Android APK pairing URI: connects directly to the PC over WireGuard
+  // (http://<tailnetIp>:<port>/drop/) without needing Tailscale Serve or HTTPS
+  // certificates, while also listing HTTPS/Serve endpoints as automatic fallbacks.
+  const pairUrl = buildPairUrl({
+    directUrl,
+    httpsDirectUrls,
+    serveUrl: servePathConfigured ? serveUrl : null,
+    dnsName: ts.dnsName,
+    hostName,
+  });
 
   return {
     ...ts,
+    hostName,
     serveOk: serve.ok,
     serveMessage: serve.message || origin.message,
     servePathPresent: Boolean(handler),
@@ -188,13 +214,11 @@ async function inspect(port, { httpsPort, httpsPorts } = {}) {
     serveProxy: handler ? handler.proxy : null,
     serveUrl,
     directUrl,
-    // Advertised for the client to probe and route bulk transfers through when
-    // reachable, but NOT the QR link: a phone must be able to open the QR, and
-    // the direct port may be blocked by the Windows firewall. Serve always works.
     httpsDirectUrl,
     httpsDirectUrls,
+    pairUrl,
     localUrl,
-    preferredUrl: servePathConfigured && serveUrl ? serveUrl : directUrl || localUrl,
+    preferredUrl: directUrl || (servePathConfigured && serveUrl ? serveUrl : null) || localUrl,
     serveCommand: `tailscale serve --bg --yes --set-path /drop http://127.0.0.1:${port}`,
   };
 }
@@ -229,6 +253,7 @@ async function configureServe(port) {
 }
 
 module.exports = {
+  buildPairUrl,
   configureServe,
   exePath,
   findServeHandler,

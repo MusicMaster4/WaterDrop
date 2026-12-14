@@ -8,10 +8,12 @@ const fs = require("fs");
 const http = require("http");
 const https = require("https");
 const mime = require("mime-types");
+const os = require("os");
 const path = require("path");
 const { Transform, pipeline } = require("stream");
 const { promisify } = require("util");
 const zlib = require("zlib");
+const pkg = require("../../package.json");
 const tailscale = require("../main/tailscale");
 
 const streamPipeline = promisify(pipeline);
@@ -1030,15 +1032,19 @@ async function handleApi({ req, res, url, relative, store, getPort, getHttpsPort
       httpsPort: getHttpsPort?.(),
       httpsPorts: getHttpsPorts?.(),
     });
-    const qrSvg = await QRCode.toString(network.preferredUrl, {
+    const qrPayload = network.pairUrl || network.preferredUrl;
+    const qrSvg = await QRCode.toString(qrPayload, {
       type: "svg",
       margin: 1,
       color: { dark: "#08080a", light: "#ffffff" },
     });
     sendJson(res, 200, {
       name: "WaterDrop",
+      version: pkg.version,
       basePath: BASE_PATH,
       retentionDays: store.retentionDays(),
+      pairUrl: qrPayload,
+      apkReleasesUrl: "https://github.com/MusicMaster4/WaterDrop/releases",
       network,
       qrSvg,
     });
@@ -1046,9 +1052,17 @@ async function handleApi({ req, res, url, relative, store, getPort, getHttpsPort
   }
 
   if ((req.method === "GET" || req.method === "HEAD") && relative === "/api/ping") {
-    // Cheap, side-effect-free reachability probe (used to test the direct HTTPS
-    // origin before routing bulk transfers through it).
-    sendJson(res, 200, { ok: true });
+    // Lightweight reachability + identity probe used by the Android APK and
+    // direct-origin probing to discover host name, version, and transfer ports.
+    sendJson(res, 200, {
+      ok: true,
+      name: "WaterDrop",
+      host: os.hostname(),
+      version: pkg.version,
+      basePath: BASE_PATH,
+      port: getPort(),
+      httpsPorts: getHttpsPorts?.() || [],
+    });
     return;
   }
 

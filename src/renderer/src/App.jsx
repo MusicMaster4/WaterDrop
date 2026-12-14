@@ -70,9 +70,10 @@ import {
 const TAILSCALE_URL = "https://tailscale.com/download";
 const TAILSCALE_IOS_URL = "https://apps.apple.com/app/tailscale/id1470499037";
 const TAILSCALE_ANDROID_URL = "https://play.google.com/store/apps/details?id=com.tailscale.ipn";
+const APK_RELEASES_URL = "https://github.com/MusicMaster4/WaterDrop/releases";
 
-// First-run setup guide: Welcome → This PC → Phone → Publish → Finish.
-const ONBOARDING_STEPS = ["Welcome", "This PC", "Phone", "Publish", "Finish"];
+// First-run setup guide: Welcome → This PC → Android App → Pair Phone → Finish.
+const ONBOARDING_STEPS = ["Welcome", "This PC", "Android App", "Pair Phone", "Finish"];
 const LAST_ONBOARD_STEP = ONBOARDING_STEPS.length - 1;
 const UPLOAD_STALL_MS = Math.max(90 * 1000, STALE_UPLOAD_LOCK_MS);
 // Drain several files at once while each file >= 1 MB also fans out across
@@ -1459,10 +1460,11 @@ export default function App() {
       <div className="grain" aria-hidden="true" />
       {showOnboarding && (
         <Onboarding
+          apkUrl={info?.apkReleasesUrl || APK_RELEASES_URL}
           network={network}
-          servePublished={Boolean(network.servePathConfigured)}
+          qrSvg={info?.qrSvg || ""}
           initialStartOnLogin={Boolean(settings.startOnLogin)}
-          onPublish={publishServe}
+          onCopyUrl={(url) => copyText(url, "Address copied")}
           onRefreshInfo={refreshInfo}
           onFinish={finishOnboarding}
         />
@@ -1470,10 +1472,14 @@ export default function App() {
       <div className="shell" hidden={showOnboarding}>
         <aside className="conn">
           <div className="url-row">
-            <div className="url-box mono" title={preferredUrl}>
-              {preferredUrl || "Preparing..."}
+            <div className="url-box mono" title={network.directUrl || preferredUrl}>
+              {network.directUrl || preferredUrl || "Preparing..."}
             </div>
-            <button className="icon-btn" title="Copy URL" onClick={() => copyText(preferredUrl)}>
+            <button
+              className="icon-btn"
+              title="Copy direct address"
+              onClick={() => copyText(network.directUrl || preferredUrl, "Address copied")}
+            >
               <Copy size={16} />
             </button>
             <button className="icon-btn only-mobile" title="QR" onClick={() => setQrOpen((open) => !open)}>
@@ -1490,9 +1496,9 @@ export default function App() {
               )}
             </div>
             <div className="conn-meta mono small">
-              <span className="muted">Path /drop</span>
-              <span className={network.servePathConfigured ? "muted" : "danger"}>
-                {network.servePathConfigured ? "published" : "not published"}
+              <span className="muted">Android APK pair</span>
+              <span className={network.tailnetIp ? "ok-text" : "danger"}>
+                {network.tailnetIp ? "direct ready" : "tailscale offline"}
               </span>
             </div>
           </div>
@@ -1501,12 +1507,17 @@ export default function App() {
             <button className="btn btn-ghost btn-sm" onClick={refreshInfo}>
               <RefreshCw size={14} /> Refresh
             </button>
-            <button className="btn btn-ghost btn-sm" onClick={publishServe}>
-              <MonitorUp size={14} /> Publish
+            <button
+              className="btn btn-ghost btn-sm"
+              onClick={() => openExternal(info?.apkReleasesUrl || APK_RELEASES_URL)}
+            >
+              <Smartphone size={14} /> Android APK
             </button>
-            <a className="btn btn-ghost btn-sm" href={preferredUrl || "#"} target="_blank" rel="noreferrer">
-              <ExternalLink size={14} /> Open
-            </a>
+            {network.servePathConfigured && network.serveUrl && (
+              <a className="btn btn-ghost btn-sm" href={network.serveUrl} target="_blank" rel="noreferrer">
+                <ExternalLink size={14} /> Web
+              </a>
+            )}
           </div>
 
           {isDesktop && (
@@ -1855,12 +1866,11 @@ function textUploadName(text) {
   return `${base || "Text"} ${stamp}.txt`;
 }
 
-function Onboarding({ network, servePublished, initialStartOnLogin, onPublish, onRefreshInfo, onFinish }) {
+function Onboarding({ apkUrl, network, qrSvg, initialStartOnLogin, onCopyUrl, onRefreshInfo, onFinish }) {
   const [step, setStep] = useState(0);
   const [direction, setDirection] = useState("fwd");
   const [tsStatus, setTsStatus] = useState(null);
   const [tsChecking, setTsChecking] = useState(false);
-  const [publishing, setPublishing] = useState(false);
   const [startOnLogin, setStartOnLogin] = useState(initialStartOnLogin);
   const [finishing, setFinishing] = useState(false);
 
@@ -1873,28 +1883,19 @@ function Onboarding({ network, servePublished, initialStartOnLogin, onPublish, o
       } else {
         setTsStatus(network || { found: false });
       }
+      await onRefreshInfo?.({ silent: true });
     } finally {
       setTsChecking(false);
     }
-  }, [network]);
+  }, [network, onRefreshInfo]);
 
   useEffect(() => {
-    if (step === 1) checkTailscale();
+    if (step === 1 || step === 3) checkTailscale();
   }, [step, checkTailscale]);
 
   function go(next) {
     setDirection(next > step ? "fwd" : "back");
     setStep(Math.max(0, Math.min(LAST_ONBOARD_STEP, next)));
-  }
-
-  async function publishNow() {
-    setPublishing(true);
-    try {
-      await onPublish();
-      await onRefreshInfo({ silent: true });
-    } finally {
-      setPublishing(false);
-    }
   }
 
   async function finish() {
@@ -1903,7 +1904,7 @@ function Onboarding({ network, servePublished, initialStartOnLogin, onPublish, o
     setFinishing(false);
   }
 
-  const ts = tsStatus || {};
+  const ts = tsStatus || network || {};
   const tsState = !ts.found
     ? { dot: "dot-warn", msg: "Tailscale isn't installed on this PC yet. Install it, then re-check." }
     : !ts.loggedIn
@@ -1911,6 +1912,8 @@ function Onboarding({ network, servePublished, initialStartOnLogin, onPublish, o
       : !ts.running
         ? { dot: "dot-warn", msg: "Tailscale is signed in but not connected. Connect it, then re-check." }
         : { dot: "dot-ok", msg: ts.dnsName ? `Connected as ${ts.dnsName}` : "Connected and ready." };
+  const directReady = Boolean(network?.tailnetIp || ts?.tailnetIp);
+  const directAddr = network?.directUrl || network?.preferredUrl || "";
 
   return (
     <section className="onboarding">
@@ -1941,13 +1944,13 @@ function Onboarding({ network, servePublished, initialStartOnLogin, onPublish, o
                 <img className="onb-hero-mark" src={logoUrl} alt="WaterDrop logo" />
                 <h1 className="onb-title">Welcome to WaterDrop</h1>
                 <p className="onb-lead">
-                  A private, AirDrop-style shelf for your files — served straight from this PC
-                  over your own Tailscale network. No cloud, no accounts, no public links.
+                  A private, AirDrop-style shelf linking this PC directly to the WaterDrop Android
+                  app over Tailscale. No cloud, no web proxy, full wire speed.
                 </p>
                 <ul className="onb-chips">
-                  <li>Private Tailscale link</li>
+                  <li>Direct Tailnet tunnel</li>
+                  <li>Native Android APK + 16× parallel streams</li>
                   <li>Original bytes, no re-encoding</li>
-                  <li>QR pairing with your phone</li>
                 </ul>
               </div>
             )}
@@ -1956,8 +1959,8 @@ function Onboarding({ network, servePublished, initialStartOnLogin, onPublish, o
               <div className="onb-step-body">
                 <h1 className="onb-title">Install Tailscale on this PC</h1>
                 <p className="onb-lead">
-                  WaterDrop reaches your phone through Tailscale — a private tunnel between
-                  your own devices. Install it here and sign in to your account.
+                  WaterDrop reaches your phone through Tailscale — a private encrypted tunnel
+                  between your own devices. Install it here and sign in to your account.
                 </p>
                 <div className="onb-card">
                   <div className="status-line">
@@ -1978,30 +1981,33 @@ function Onboarding({ network, servePublished, initialStartOnLogin, onPublish, o
 
             {step === 2 && (
               <div className="onb-step-body">
-                <h1 className="onb-title">Set up your phone</h1>
+                <h1 className="onb-title">Install on your phone</h1>
                 <p className="onb-lead">
-                  Add your phone to the <b>same</b> Tailscale account so it can reach this
-                  computer's shelf.
+                  Install Tailscale (same account) and the <b>WaterDrop Android app</b> so your
+                  phone connects straight to this PC without needing a browser.
                 </p>
                 <div className="onb-phone-steps">
                   <div className="onb-phone-step">
                     <span className="onb-phone-num">1</span>
-                    <h3 className="onb-phone-title">Install</h3>
-                    <p className="onb-phone-desc">Get the Tailscale app.</p>
+                    <h3 className="onb-phone-title">Tailscale</h3>
+                    <p className="onb-phone-desc">Sign in with the same account and connect.</p>
                     <div className="onb-phone-links">
-                      <button className="onb-link" onClick={() => openExternal(TAILSCALE_IOS_URL)}>App Store ↗</button>
                       <button className="onb-link" onClick={() => openExternal(TAILSCALE_ANDROID_URL)}>Google Play ↗</button>
+                      <button className="onb-link" onClick={() => openExternal(TAILSCALE_IOS_URL)}>App Store ↗</button>
                     </div>
                   </div>
                   <div className="onb-phone-step">
                     <span className="onb-phone-num">2</span>
-                    <h3 className="onb-phone-title">Sign in</h3>
-                    <p className="onb-phone-desc">Use the same account as this PC.</p>
+                    <h3 className="onb-phone-title">WaterDrop APK</h3>
+                    <p className="onb-phone-desc">Download the latest Android APK from Releases.</p>
+                    <div className="onb-phone-links">
+                      <button className="onb-link" onClick={() => openExternal(apkUrl)}>Get Android APK ↗</button>
+                    </div>
                   </div>
                   <div className="onb-phone-step">
                     <span className="onb-phone-num">3</span>
-                    <h3 className="onb-phone-title">Connect</h3>
-                    <p className="onb-phone-desc">Turn Tailscale on and keep it connected.</p>
+                    <h3 className="onb-phone-title">Open &amp; Scan</h3>
+                    <p className="onb-phone-desc">Tap Scan QR on the next step to link permanently.</p>
                   </div>
                 </div>
               </div>
@@ -2009,34 +2015,49 @@ function Onboarding({ network, servePublished, initialStartOnLogin, onPublish, o
 
             {step === 3 && (
               <div className="onb-step-body">
-                <h1 className="onb-title">Publish your shelf</h1>
+                <h1 className="onb-title">Pair your phone</h1>
                 <p className="onb-lead">
-                  WaterDrop shares files at a private <span className="mono">/drop</span> path over
-                  Tailscale Serve. Publish it once so the QR code carries a real phone-ready link.
+                  Open the <b>WaterDrop</b> app on Android and scan this QR code. Your phone links
+                  directly over Tailscale — no website publishing or certificates needed.
                 </p>
-                <div className="onb-card">
-                  <div className="status-line">
-                    <span className={`dot ${servePublished ? "dot-ok" : "dot-warn"}`} />
-                    <span>
-                      {servePublished
-                        ? "/drop is published over Tailscale Serve."
-                        : "/drop isn't published yet."}
-                    </span>
+                <div className="onb-pair-grid">
+                  <div className="onb-pair-qr">
+                    <div className="qr-frame onb-qr-frame">
+                      {qrSvg ? (
+                        <div className="qr-svg" dangerouslySetInnerHTML={{ __html: qrSvg }} />
+                      ) : (
+                        <span className="qr-empty mono small">Waiting for Tailscale…</span>
+                      )}
+                    </div>
                   </div>
-                  {network?.preferredUrl && (
-                    <div className="onb-url mono small" title={network.preferredUrl}>{network.preferredUrl}</div>
-                  )}
-                </div>
-                <div className="onb-actions">
-                  <button className="btn btn-solid btn-sm" onClick={publishNow} disabled={publishing || servePublished}>
-                    <MonitorUp size={14} /> {servePublished ? "Published" : publishing ? "Publishing…" : "Publish /drop"}
-                  </button>
-                  <button className="btn btn-ghost btn-sm" onClick={() => onRefreshInfo()}>
-                    <RefreshCw size={14} /> Refresh
-                  </button>
+                  <div className="onb-pair-info">
+                    <div className="onb-card">
+                      <div className="status-line">
+                        <span className={`dot ${directReady ? "dot-ok" : "dot-warn"}`} />
+                        <span>
+                          {directReady
+                            ? "Direct Tailnet link ready for Android pairing."
+                            : "Connect Tailscale on this PC to generate your pairing QR."}
+                        </span>
+                      </div>
+                      {directAddr && (
+                        <div className="onb-url mono small" title={directAddr}>{directAddr}</div>
+                      )}
+                    </div>
+                    <div className="onb-actions">
+                      {directAddr && (
+                        <button className="btn btn-solid btn-sm" onClick={() => onCopyUrl?.(directAddr)}>
+                          <Copy size={14} /> Copy address
+                        </button>
+                      )}
+                      <button className="btn btn-ghost btn-sm" onClick={checkTailscale} disabled={tsChecking}>
+                        <RefreshCw size={14} /> Refresh
+                      </button>
+                    </div>
+                  </div>
                 </div>
                 <p className="onb-note mono small faint">
-                  No Tailscale yet? You can still publish later from the main window.
+                  You can always scan this QR code later from the left sidebar.
                 </p>
               </div>
             )}
@@ -2046,8 +2067,8 @@ function Onboarding({ network, servePublished, initialStartOnLogin, onPublish, o
                 <span className="onb-hero-mark onb-hero-mark-sm"><ShieldCheck size={44} strokeWidth={1.35} /></span>
                 <h1 className="onb-title">You're all set</h1>
                 <p className="onb-lead">
-                  Drop files into WaterDrop, scan the QR code with your phone, and grab them from the
-                  shelf. Should WaterDrop start automatically when this computer boots?
+                  Drop files into WaterDrop on this PC or share straight from your Android phone.
+                  Should WaterDrop start automatically when this computer boots?
                 </p>
                 <div className="onb-segmented" role="radiogroup" aria-label="Start on login">
                   <button

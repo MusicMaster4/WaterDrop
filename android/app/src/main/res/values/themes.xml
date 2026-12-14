@@ -1,0 +1,7 @@
+<resources>
+    <style name="Theme.WaterDrop" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@android:color/black</item>
+        <item name="android:statusBarColor">#08080A</item>
+        <item name="android:navigationBarColor">#08080A</item>
+    </style>
+</resources>
