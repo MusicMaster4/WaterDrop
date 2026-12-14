@@ -7,61 +7,111 @@
 <title>WaterDrop</title>
 <style nonce="NONCE">
   * { box-sizing:border-box }
-  body { margin:0; font:16px "Segoe UI",system-ui,sans-serif; background:#08080a; color:#f7f8fa; color-scheme:dark }
-  main { min-height:100svh; display:grid; place-items:center; padding:32px 20px; background:radial-gradient(ellipse 55% 60% at 50% 40%,#222228,transparent) }
-  article { width:min(100%,470px); min-width:0; border:1px solid #ffffff24; border-radius:32px; text-align:center; background:linear-gradient(160deg,#1d1d22,#0d0d10 66%); box-shadow:0 40px 110px #0009,inset 0 1px #ffffff18; padding:36px clamp(22px,6vw,46px) 30px; overflow:hidden }
-  strong { font-size:21px; letter-spacing:-.9px; font-weight:850 }
-  .water { display:block; width:140%; margin:12px -20% 10px; overflow:visible }
-  .drop { animation:land .85s cubic-bezier(.18,.8,.27,1) both }
-  .wake { animation:spread 1.15s ease-out both; transform-origin:50% 80% }
-  @keyframes land { from { transform:translateY(-28px); opacity:0 } }
-  @keyframes spread { from { transform:scale(.38); opacity:0 } }
-  h1 { margin:0; font:750 clamp(23px,5vw,32px)/1.15 "Segoe UI",system-ui,sans-serif; letter-spacing:-.04em; overflow-wrap:anywhere; text-wrap:balance }
-  #size { color:#aeb2b8; margin:12px 0 0; font:14px ui-monospace,Consolas,monospace }
-  form { margin-top:32px }
-  button { width:100%; display:flex; gap:10px; align-items:center; justify-content:center; font:700 17px "Segoe UI",system-ui,sans-serif; color:#08080a; background:#f7f8fa; border:0; border-radius:15px; padding:17px; cursor:pointer; transition:transform .2s }
-  button:hover:enabled { transform:translateY(-2px) }
-  button:focus-visible { outline:3px solid #8fb89a; outline-offset:5px }
-  button:disabled { background:#8fb89a; cursor:default }
-  #note { margin:20px auto 0; max-width:32ch; color:#aeb2b8; font-size:14px; line-height:1.5; text-wrap:balance }
-  [hidden] { display:none }
-  @media(prefers-reduced-motion:reduce) { .wake,.drop { animation:none } button { transition:none } }
+  :root { color-scheme:dark; --ink:#f7f8fa; --silver:#aeb2b8; --base:#08080a; --sage:#a3cfb0 }
+  body { margin:0; font:16px "Segoe UI",system-ui,sans-serif; color:var(--ink); background:var(--base) }
+  main {
+    min-height:100vh; min-height:100svh; display:grid; grid-template-columns:minmax(0,1fr);
+    place-items:center; padding:24px 16px;
+    background:radial-gradient(ellipse 70% 85% at 50% 0%,#24252a,transparent 85%);
+  }
+  article {
+    width:min(100%,460px); overflow:hidden; text-align:center;
+    background:linear-gradient(165deg,#202126,#101114 48%,#121215);
+    border:1px solid #ffffff20; border-radius:30px;
+    box-shadow:inset 0 1px #ffffff12,0 32px 90px #0009;
+    padding:32px clamp(20px,6vw,38px) 28px;
+  }
+  strong { display:block; font-size:21px; font-weight:800; letter-spacing:-1px }
+  .water { width:calc(100% + 100px); margin:4px -50px 12px; display:block }
+  .drop { animation:land .7s cubic-bezier(.18,.8,.27,1) both }
+  .ripples { transform-origin:50% 78%; animation:spread .95s ease-out both }
+  @keyframes land { from { transform:translateY(-18px); opacity:0 } }
+  @keyframes spread { from { transform:scale(.6); opacity:0 } }
+  h1 {
+    margin:0; font-size:clamp(22px,5vw,30px); font-weight:670; line-height:1.18;
+    letter-spacing:-.035em; overflow-wrap:anywhere; text-wrap:balance;
+  }
+  h1.long { font-size:clamp(18px,4vw,23px); line-height:1.3; letter-spacing:-.02em }
+  #details { color:var(--silver); margin:12px 0 0; font:14px ui-monospace,Consolas,monospace }
+  form { margin:30px 0 0 }
+  button {
+    width:100%; display:flex; gap:10px; align-items:center; justify-content:center;
+    font:700 17px "Segoe UI",system-ui,sans-serif; color:var(--base); background:var(--ink);
+    border:0; border-radius:16px; padding:17px 12px; cursor:pointer; transition:transform .18s,background .18s;
+  }
+  button:hover:enabled { background:white; transform:translateY(-2px) }
+  button:active:enabled { transform:scale(.985) }
+  button:focus-visible { outline:3px solid var(--sage); outline-offset:5px }
+  button:disabled { background:var(--sage); cursor:default }
+  #note { margin:18px auto 0; color:var(--silver); font-size:14px; line-height:1.5; text-wrap:balance }
+  #note:empty { display:none }
+  time { color:var(--ink); font-variant-numeric:tabular-nums }
+  [hidden], .cross, .check { display:none }
+  .expired .cross, .sent .check { display:block }
+  .expired .arrow, .sent .arrow { display:none }
+  .expired .ripples { opacity:.4 }
+  .sent .symbol { stroke:var(--sage) }
+  @media (max-height:580px) {
+    main { padding:12px }
+    article { padding-block:20px }
+    .water { height:116px }
+    form { margin-top:18px }
+  }
+  @media (prefers-reduced-motion:reduce) {
+    .ripples,.drop { animation:none }
+    button { transition:none }
+    button:hover:enabled, button:active:enabled { transform:none }
+  }
 </style>
 </head>
 <body>
 <main>
-<article aria-live="polite">
+<article>
   <strong>WaterDrop</strong>
   <svg class="water" viewBox="0 0 480 206" fill="none" aria-hidden="true">
     <defs>
-      <linearGradient id="silver" x1="0" x2=".8" y2="1">
-        <stop stop-color="#fff"/><stop offset=".25" stop-color="#aeb2b8"/><stop offset=".48" stop-color="#37373f"/>
-        <stop offset=".65" stop-color="#08080a"/><stop offset=".87" stop-color="#48484e"/><stop offset="1" stop-color="#f7f8fa"/>
+      <linearGradient id="rim" x1=".05" y1=".06" x2=".91" y2=".9">
+        <stop stop-color="#fff"/><stop offset=".3" stop-color="#aeb2b8"/>
+        <stop offset=".48" stop-color="#282931"/><stop offset=".75" stop-color="#f7f8fa"/>
+        <stop offset="1" stop-color="#666870"/>
       </linearGradient>
-      <radialGradient id="light" cx=".68" cy=".13" r=".92">
-        <stop stop-color="#fff"/><stop offset=".46" stop-color="#fff" stop-opacity="0"/><stop offset=".85" stop-color="#fff" stop-opacity="0"/><stop offset="1" stop-color="#fff" stop-opacity=".8"/>
+      <radialGradient id="glass" cx=".46" cy=".54" r=".52">
+        <stop stop-color="#14151b"/><stop offset=".6" stop-color="#24252c"/>
+        <stop offset=".87" stop-color="#494b54"/><stop offset="1" stop-color="#e1e4ec"/>
       </radialGradient>
-      <linearGradient id="edge" x2="0" y2="1">
-        <stop stop-color="#fff" stop-opacity="0"/><stop offset=".48" stop-color="#aeb2b8"/><stop offset=".87" stop-color="#fff" stop-opacity=".12"/><stop offset="1" stop-color="#f7f8fa"/>
+      <linearGradient id="wave" x2="0" y2="1">
+        <stop stop-color="#fff" stop-opacity=".18"/><stop offset=".42" stop-color="#fff" stop-opacity=".04"/>
+        <stop offset=".65" stop-color="#fff" stop-opacity=".6"/><stop offset="1" stop-color="#fff"/>
       </linearGradient>
-      <path id="form" d="M240 19C234 43 198 72 198 99a42 42 0 0 0 84 0c0-27-36-56-42-80Z"/>
+      <radialGradient id="glow">
+        <stop stop-color="#f7f8fa" stop-opacity=".38"/><stop offset="1" stop-color="#d7dade" stop-opacity="0"/>
+      </radialGradient>
     </defs>
-    <g class="wake" stroke="url(#edge)">
-      <ellipse cx="240" cy="161" rx="244" ry="43" opacity=".12"/>
-      <ellipse cx="240" cy="161" rx="182" ry="31" opacity=".25"/>
-      <ellipse cx="240" cy="161" rx="125" ry="21" opacity=".44"/>
-      <ellipse cx="240" cy="161" rx="77" ry="13" opacity=".68"/>
-      <ellipse cx="240" cy="161" rx="38" ry="6"/>
+    <g class="ripples" stroke="url(#wave)">
+      <ellipse cx="240" cy="158" rx="190" ry="49" fill="url(#glow)" stroke="none" opacity=".42"/>
+      <ellipse cx="240" cy="158" rx="300" ry="44" opacity=".08"/>
+      <ellipse cx="240" cy="158" rx="224" ry="34" opacity=".12"/>
+      <ellipse cx="240" cy="158" rx="160" ry="25" opacity=".23"/>
+      <ellipse cx="240" cy="158" rx="110" ry="18" opacity=".36"/>
+      <ellipse cx="240" cy="158" rx="70" ry="12" opacity=".62"/>
+      <ellipse cx="240" cy="158" rx="34" ry="6" fill="url(#glow)"/>
     </g>
     <g class="drop">
-      <use href="#form" fill="url(#silver)" stroke="url(#edge)"/>
-      <use href="#form" fill="url(#light)"/>
-      <path d="M235 48Q197 94 212 112Q207 96 235 48" fill="#fff" opacity=".84"/>
-      <path d="M238 134Q270 134 275 103Q261 129 238 134" fill="#fff"/>
+      <path d="M240 23C230 42 191 77 191 99a49 46 0 0 0 98 0c0-22-39-57-49-76Z" fill="url(#glass)" stroke="url(#rim)" stroke-width="2"/>
+      <path d="M236 38C221 59 196 80 197 102c1 13 8 20 15 24-13-22-6-40 24-88Z" fill="url(#rim)" opacity=".85"/>
+      <path d="M252 54c22 29 30 39 25 58 13-20-3-38-25-58Z" fill="#fff"/>
+      <path d="M216 131c20 17 47 9 56-10-16 15-32 18-56 10Z" fill="#fff" opacity=".75"/>
+      <g class="symbol" stroke="#f7f8fa" stroke-linejoin="round" stroke-linecap="round" stroke-width="4">
+        <path class="arrow" d="M240 78v33m-13-13 13 13 13-13"/>
+        <path class="cross" d="m229 85 22 22m0-22-22 22"/>
+        <path class="check" d="m224 96 11 11 21-24"/>
+      </g>
     </g>
   </svg>
-  <h1 dir="auto">Abrindo arquivo…</h1>
-  <p id="size" hidden></p>
+  <div role="status">
+    <h1 dir="auto">Abrindo arquivo…</h1>
+    <p id="details" hidden></p>
+  </div>
   <form hidden method="post" action="/download">
     <input type="hidden" name="ticket">
     <button>
@@ -76,37 +126,68 @@
 <script nonce="NONCE">
   const key = location.hash.slice(1);
   history.replaceState(null, "", "/");
+  const card = document.querySelector("article");
   const form = document.querySelector("form");
   const title = document.querySelector("h1");
-  const size = document.querySelector("#size");
+  const details = document.querySelector("#details");
   const note = document.querySelector("#note");
-  function expired() {
-    form.hidden = size.hidden = true;
-    title.textContent = "Link indisponível";
-    note.textContent = "O link expirou ou já foi usado. Peça um novo link a quem enviou o arquivo.";
+  function unavailable(expired = true) {
+    form.hidden = details.hidden = true;
+    form.elements.ticket.value = "";
+    card.className = "expired";
+    title.className = "";
+    title.textContent = expired ? "Link indisponível" : "Falha na conexão";
+    note.textContent = expired ? "O link expirou ou já foi usado. Peça um novo link." : "Verifique a conexão e peça um novo link.";
   }
   async function claim() {
-    if (!/^[\w-]{43}$/.test(key)) return expired();
+    if (!/^[\w-]{43}$/.test(key)) return unavailable();
     const res = await fetch("/claim", { method:"POST", body:key, credentials:"omit", redirect:"error" });
-    if (!res.ok) return expired();
+    if (!res.ok) return unavailable(res.status === 410);
     const data = await res.json();
-    title.textContent = data.name;
+    // Allow names generated by cameras and screenshot tools to wrap at
+    // separators. Keep the original text, including the extension.
+    title.replaceChildren();
+    for (const part of data.name.split(/([_-])/)) {
+      title.append(part);
+      if (part === "_" || part === "-") title.append(document.createElement("wbr"));
+    }
+    title.classList.toggle("long", data.name.length > 30);
     const i = Math.min(4, Math.floor(Math.log(Math.max(1, data.size)) / Math.log(1024)));
-    size.textContent = (data.size / 1024**i).toLocaleString("pt-BR", { maximumFractionDigits:2 }) + " " + ["B","KB","MB","GB","TB"][i];
+    const size = (data.size / 1024**i).toLocaleString("pt-BR", { maximumFractionDigits:2 }) + " " + ["B","KB","MB","GB","TB"][i];
+    const ext = data.name.match(/\.([a-z0-9]{1,8})$/i)?.[1];
+    details.textContent = ext ? ext.toUpperCase() + " · " + size : size;
     form.elements.ticket.value = data.ticket;
-    form.hidden = size.hidden = false;
-    const time = new Date(data.until).toLocaleTimeString("pt-BR", { hour:"2-digit", minute:"2-digit" });
-    note.textContent = "Baixe uma vez até " + time + ". Mantenha esta página aberta sem recarregar.";
-    const timer = setTimeout(expired, Math.max(0, data.until - Date.now()));
-    form.onsubmit = () => {
-      clearTimeout(timer);
-      form.querySelector("button").disabled = true;
-      form.querySelector("button").textContent = "Download solicitado";
+    form.hidden = details.hidden = false;
+    const clock = document.createElement("time");
+    note.replaceChildren("Tempo restante ", clock, " · Não recarregue");
+    const end = Date.now() + data.ttlMs;
+    function updateClock() {
+      const left = Math.ceil((end - Date.now()) / 1000);
+      if (left <= 0) {
+        clearInterval(timer);
+        unavailable();
+        return;
+      }
+      clock.textContent = String(Math.floor(left / 60)).padStart(2, "0") + ":" + String(left % 60).padStart(2, "0");
+    }
+    const timer = setInterval(updateClock, 1000);
+    updateClock();
+    form.onsubmit = event => {
+      if (Date.now() >= end || card.classList.contains("sent")) {
+        event.preventDefault();
+        return;
+      }
+      clearInterval(timer);
+      card.className = "sent";
+      const button = form.querySelector("button");
+      button.disabled = true;
+      button.textContent = "Download solicitado";
       note.textContent = "Se a transferência falhar, peça um novo link.";
     };
   }
-  if (document.prerendering) document.addEventListener("prerenderingchange", () => claim().catch(expired));
-  else claim().catch(expired);
+  const start = () => claim().catch(() => unavailable(false));
+  if (document.prerendering) document.addEventListener("prerenderingchange", start, { once:true });
+  else start();
 </script>
 </body>
 </html>

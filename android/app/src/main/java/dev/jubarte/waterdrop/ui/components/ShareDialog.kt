@@ -12,6 +12,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.jubarte.waterdrop.data.WaterDropApi
 import dev.jubarte.waterdrop.model.ShelfFile
@@ -60,7 +61,7 @@ fun ShareDialog(file: ShelfFile, limit: Int, base: String, api: WaterDropApi, on
                 if (revoke) {
                     api.revokeLinks(base, file.id)
                     link = null
-                    message = "External links revoked."
+                    message = "Links revoked"
                 } else {
                     link = api.createLink(base, file.id)
                 }
@@ -71,12 +72,11 @@ fun ShareDialog(file: ShelfFile, limit: Int, base: String, api: WaterDropApi, on
     AlertDialog(
         containerColor = Noir.PanelSolid,
         onDismissRequest = { if (!busy) onDismiss() },
-        title = { Text("Share external link") },
+        title = { Text("External link") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(file.name, color = Noir.Ink, maxLines = 2)
-                Text("Anyone with the link can open this file. Each visit counts, even without a download. Keep WaterDrop running on the PC.")
-                Text("$limit ${if (limit == 1) "visit" else "visits"} · Up to 24 hours via Cloudflare", color = Noir.Silver)
+                Text(file.name, color = Noir.Ink, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text("$limit ${if (limit == 1) "visit" else "visits"} · Up to 24 h", color = Noir.Silver)
                 if (busy) {
                     LinearProgressIndicator(Modifier.fillMaxWidth())
                     Text("Connecting…")
@@ -87,25 +87,27 @@ fun ShareDialog(file: ShelfFile, limit: Int, base: String, api: WaterDropApi, on
                             Text("Create link", color = MaterialTheme.colorScheme.onPrimary)
                         }
                     } else {
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Button(onClick = {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Button(modifier = Modifier.weight(1f), onClick = {
                                 val intent = Intent(Intent.ACTION_SEND).apply {
                                     type = "text/plain"
                                     putExtra(Intent.EXTRA_TEXT, url)
                                 }
                                 context.startActivity(Intent.createChooser(intent, null))
-                            }) { Text("Share") }
-                            OutlinedButton(onClick = {
+                            }) { Text("Share", color = MaterialTheme.colorScheme.onPrimary) }
+                            OutlinedButton(modifier = Modifier.weight(1f), onClick = {
                                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                                 cm.setPrimaryClip(ClipData.newPlainText("WaterDrop", url))
                                 message = "Link copied"
                             }) { Text("Copy") }
                         }
                     }
-                    TextButton(onClick = { perform(true) }) { Text("Revoke all links for this file", color = Noir.Silver) }
                 }
                 if (message.isNotBlank()) Text(message)
             }
+        },
+        dismissButton = {
+            TextButton(enabled = !busy, onClick = { perform(true) }) { Text("Revoke links") }
         },
         confirmButton = { TextButton(enabled = !busy, onClick = onDismiss) { Text("Close") } },
     )

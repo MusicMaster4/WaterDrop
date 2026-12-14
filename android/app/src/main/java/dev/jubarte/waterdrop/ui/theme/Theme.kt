@@ -61,6 +61,8 @@ private val WaterDropColorScheme = darkColorScheme(
     onError = Noir.Bg,
 )
 
+// Leave typography color unspecified so nested text (especially dialog
+// buttons) inherits the component's content color, including disabled states.
 private val WaterDropTypography = Typography(
     headlineMedium = TextStyle(
         fontFamily = FontFamily.SansSerif,
@@ -68,21 +70,18 @@ private val WaterDropTypography = Typography(
         fontSize = 26.sp,
         lineHeight = 30.sp,
         letterSpacing = (-0.3).sp,
-        color = Noir.Ink,
     ),
     titleMedium = TextStyle(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.Bold,
         fontSize = 16.sp,
         lineHeight = 22.sp,
-        color = Noir.Ink,
     ),
     bodyMedium = TextStyle(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.Normal,
         fontSize = 14.sp,
         lineHeight = 20.sp,
-        color = Noir.Text,
     ),
     labelSmall = TextStyle(
         fontFamily = FontFamily.Monospace,
@@ -90,7 +89,6 @@ private val WaterDropTypography = Typography(
         fontSize = 11.sp,
         lineHeight = 15.sp,
         letterSpacing = 0.4.sp,
-        color = Noir.Muted,
     ),
 )
 

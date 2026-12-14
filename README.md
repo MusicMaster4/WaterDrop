@@ -144,7 +144,7 @@ Choose **Share file → Create external link** on the PC or **⋮ → Share exte
 - The private shelf accepts loopback and Tailscale client addresses. Restrict access to trusted devices with Tailscale ACLs. Clients with shelf access can manage files, create links and change the visit limit.
 - Files stay on the PC until deleted or expired (seven days by default). External transfers stream from the PC without uploading a stored copy to a hosting service.
 - Keep the pairing QR and shelf address private. Creating an external link leaves Tailscale Serve unchanged.
-- Windows builds fetch the pinned cloudflared binary and its license from upstream and verify their SHA-256 digests. The app starts the tunnel only on explicit sharing and stops it after the last link, ticket and transfer are gone.
+- Windows builds fetch the pinned cloudflared binary and its license from upstream and verify their SHA-256 digests. The app starts the tunnel only on explicit sharing and keeps the empty tunnel ready for up to 90 seconds after the last download to speed up consecutive shares. Used links and tickets remain invalid.
 
 ## Updates
 
