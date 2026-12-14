@@ -83,7 +83,9 @@ fun ShareDialog(file: ShelfFile, limit: Int, base: String, api: WaterDropApi, on
                 } else {
                     val url = link
                     if (url == null) {
-                        Button(onClick = { perform(false) }, modifier = Modifier.fillMaxWidth()) { Text("Create link") }
+                        Button(onClick = { perform(false) }, modifier = Modifier.fillMaxWidth()) {
+                            Text("Create link", color = MaterialTheme.colorScheme.onPrimary)
+                        }
                     } else {
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             Button(onClick = {
