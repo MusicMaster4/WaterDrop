@@ -71,12 +71,12 @@ object TransferHttpClient {
             .build()
     }
 
-    /** Long-lived SSE event stream client (no read timeout). */
+    /** Allow two missed 25s heartbeats before reconnecting a half-open stream. */
     val sseClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .socketFactory(TunedSocketFactory())
             .connectTimeout(8, TimeUnit.SECONDS)
-            .readTimeout(0, TimeUnit.MILLISECONDS)
+            .readTimeout(55, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .build()
     }

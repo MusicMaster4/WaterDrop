@@ -25,12 +25,16 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -50,6 +54,7 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderZip
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.Refresh
@@ -58,8 +63,14 @@ import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Checkbox
-import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
@@ -77,20 +88,26 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import coil.compose.AsyncImage
 import dev.jubarte.waterdrop.R
+import dev.jubarte.waterdrop.data.ShelfResult
 import dev.jubarte.waterdrop.data.SseEvent
 import dev.jubarte.waterdrop.data.WaterDropApi
 import dev.jubarte.waterdrop.model.PairedServer
@@ -109,14 +126,19 @@ import dev.jubarte.waterdrop.ui.theme.Noir
 import dev.jubarte.waterdrop.ui.theme.formatBytes
 import dev.jubarte.waterdrop.ui.theme.formatPercent
 import dev.jubarte.waterdrop.ui.theme.formatTimeLeft
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.launch
+
+private enum class Connection { Checking, Connected, Reconnecting, ListUnavailable, Unreachable }
 
 @Composable
 fun ShelfScreen(
     server: PairedServer,
     api: WaterDropApi,
     updateState: UpdateState,
+    onRouteChanged: (PairedServer) -> Unit,
     sharedUris: List<Uri>,
     sharedText: String?,
     onConsumeShares: () -> Unit,
@@ -131,9 +153,11 @@ fun ShelfScreen(
     val scope = rememberCoroutineScope()
 
     val transfers by TransferRepository.transfers.collectAsState()
-    var files by remember { mutableStateOf<List<ShelfFile>>(emptyList()) }
-    var pending by remember { mutableStateOf<List<PendingUpload>>(emptyList()) }
-    var online by remember { mutableStateOf(true) }
+    var files by remember(server.name) { mutableStateOf<List<ShelfFile>>(emptyList()) }
+    var pending by remember(server.name) { mutableStateOf<List<PendingUpload>>(emptyList()) }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val refreshRequests = remember { Channel<Unit>(Channel.CONFLATED) }
+    var connection by remember(server.name) { mutableStateOf(Connection.Checking) }
     var refreshing by remember { mutableStateOf(false) }
     var notice by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
 
@@ -156,21 +180,8 @@ fun ShelfScreen(
         }
     }
 
-    fun refreshShelf(silent: Boolean = false) {
-        scope.launch {
-            if (!silent) refreshing = true
-            runCatching { api.fetchFiles(server.activeUrl) }
-                .onSuccess { snap ->
-                    files = snap.files
-                    pending = snap.pending.filter { p -> snap.files.none { it.id == p.id } }
-                    online = true
-                }
-                .onFailure { err ->
-                    online = false
-                    if (!silent) showNotice(err.message ?: "Could not reach PC", isWarn = true)
-                }
-            refreshing = false
-        }
+    fun requestRefresh() {
+        refreshRequests.trySend(Unit)
     }
 
     fun uploadPickedUris(uris: List<Uri>) {
@@ -181,7 +192,7 @@ fun ShelfScreen(
                 runCatching { api.createFolder(server.activeUrl) }
                     .onFailure { showNotice(it.message ?: "Could not create folder", isWarn = true) }
                     .getOrNull()
-                    ?.also { refreshShelf(silent = true) }
+                    ?.also { requestRefresh() }
             } else {
                 null
             }
@@ -191,7 +202,7 @@ fun ShelfScreen(
                     server = server,
                     uri = uri,
                     folderId = folderId,
-                    onComplete = { refreshShelf(silent = true) },
+                    onComplete = { requestRefresh() },
                 )
             }
         }
@@ -203,36 +214,58 @@ fun ShelfScreen(
         if (uris.isNotEmpty()) uploadPickedUris(uris)
     }
 
-    // Initial load + SSE live event stream + gentle periodic backup poll
-    LaunchedEffect(server.activeUrl) {
-        refreshShelf(silent = false)
-        launch {
-            api.observeEvents(server.activeUrl) { event ->
-                when (event) {
-                    SseEvent.FilesChanged -> refreshShelf(silent = true)
-                    SseEvent.NetworkChanged -> refreshShelf(silent = true)
-                    is SseEvent.UploadProgress -> {
-                        pending = pending.map { item ->
-                            if (item.id == event.id) {
-                                item.copy(
+    // One reader serializes polling, manual refresh and bursts of live events.
+    // Returning from the background always checks the PC immediately.
+    LaunchedEffect(server, lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            launch {
+                api.observeEvents(server.activeUrl) { event ->
+                    when (event) {
+                        SseEvent.FilesChanged, SseEvent.NetworkChanged -> requestRefresh()
+                        is SseEvent.UploadProgress -> launch {
+                            pending = pending.map { item ->
+                                if (item.id != event.id) item else item.copy(
                                     receivedBytes = event.receivedBytes,
-                                    size = if (event.totalSize > 0L) event.totalSize else item.size,
+                                    size = event.totalSize.takeIf { it > 0 } ?: item.size,
                                 )
-                            } else {
-                                item
                             }
                         }
                     }
                 }
             }
-        }
-        while (true) {
-            delay(15_000)
-            refreshShelf(silent = true)
+            var misses = 0
+            while (true) {
+                refreshing = true
+                val result = api.refreshShelf(server)
+                refreshing = false
+                when (result) {
+                    is ShelfResult.Loaded -> {
+                        misses = 0
+                        connection = Connection.Connected
+                        files = result.snapshot.files
+                        pending = result.snapshot.pending.filter { p -> files.none { it.id == p.id } }
+                        if (result.server != server) onRouteChanged(result.server)
+                    }
+                    ShelfResult.ListUnavailable -> {
+                        misses = 0
+                        connection = Connection.ListUnavailable
+                    }
+                    ShelfResult.Unreachable -> {
+                        misses++
+                        connection = if (misses == 1) Connection.Reconnecting else Connection.Unreachable
+                    }
+                }
+                val interval = when (connection) {
+                    Connection.Reconnecting -> 2_000L
+                    Connection.Unreachable, Connection.ListUnavailable -> 6_000L
+                    else -> 15_000L
+                }
+                withTimeoutOrNull(interval) { refreshRequests.receive() }
+            }
         }
     }
 
-    // Consume native Android Share Sheet files or shared text immediately!
+    // Consume each Android share once, even if the active route changes.
     LaunchedEffect(sharedUris, sharedText, server.activeUrl) {
         if (sharedUris.isNotEmpty() || !sharedText.isNullOrBlank()) {
             val uris = sharedUris.toList()
@@ -241,7 +274,7 @@ fun ShelfScreen(
             if (uris.isNotEmpty()) uploadPickedUris(uris)
             if (!text.isNullOrBlank()) {
                 TransferRepository.startUploadText(context, server, text) {
-                    refreshShelf(silent = true)
+                    requestRefresh()
                 }
             }
         }
@@ -281,7 +314,7 @@ fun ShelfScreen(
             api = api,
             onDownload = {
                 view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                TransferRepository.startDownload(context, server, file) { refreshShelf(silent = true) }
+                TransferRepository.startDownload(context, server, file) { requestRefresh() }
             },
             onCopyText = { text ->
                 copyToClipboard(context, text)
@@ -299,94 +332,63 @@ fun ShelfScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .statusBarsPadding(),
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .imePadding(),
         ) {
-            // Top bar: WaterDrop mark + PC Direct connection pill + refresh + settings
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(Noir.BgSoft)
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                    .padding(start = 20.dp, end = 12.dp, top = 12.dp, bottom = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Image(
                     painter = painterResource(id = R.drawable.ic_waterdrop_logo),
                     contentDescription = "WaterDrop",
-                    modifier = Modifier
-                        .size(30.dp)
-                        .clip(RoundedCornerShape(8.dp)),
+                    modifier = Modifier.size(40.dp).clip(RoundedCornerShape(12.dp)),
                 )
-                Column(modifier = Modifier.weight(1f)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(7.dp)
-                                .clip(CircleShape)
-                                .background(if (online) Noir.Ok else Noir.Danger),
-                        )
-                        Text(
-                            text = server.name,
-                            color = Noir.Ink,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 14.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    Text(
-                        text = if (online) {
-                            "${server.transportLabel} · ${files.size} items · ${formatBytes(files.sumOf { it.size })}"
-                        } else {
-                            "Offline · check Tailscale"
-                        },
-                        color = if (online) Noir.Muted else Noir.Danger,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 10.5.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-
-                IconButton(
-                    onClick = { refreshShelf(silent = false) },
-                    modifier = Modifier
-                        .size(36.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(Noir.Panel)
-                        .border(1.dp, Noir.LineStrong, RoundedCornerShape(8.dp)),
+                Column(
+                    modifier = Modifier.weight(1f).padding(start = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Refresh,
-                        contentDescription = "Refresh",
-                        tint = if (refreshing) Noir.Ice else Noir.Silver,
-                        modifier = Modifier.size(18.dp),
+                    Text(
+                        server.name, color = Noir.Ink, fontWeight = FontWeight.Bold,
+                        fontSize = 17.sp, lineHeight = 22.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
                     )
-                }
-
-                Box {
-                    IconButton(
-                        onClick = { showSettings = true },
-                        modifier = Modifier
-                            .size(36.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(Noir.Panel)
-                            .border(
-                                1.dp,
-                                if (hasUpdateBadge) Noir.Ok else Noir.LineStrong,
-                                RoundedCornerShape(8.dp),
-                            ),
-                    ) {
-                        Icon(
-                            imageVector = if (hasUpdateBadge) Icons.Rounded.SystemUpdate else Icons.Rounded.Settings,
-                            contentDescription = "Settings",
-                            tint = if (hasUpdateBadge) Noir.Ok else Noir.Silver,
-                            modifier = Modifier.size(18.dp),
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        val color = when (connection) {
+                            Connection.Connected -> Noir.Ok
+                            Connection.Unreachable -> Noir.Danger
+                            else -> Noir.Ice
+                        }
+                        Box(Modifier.size(7.dp).background(color, CircleShape))
+                        Text(
+                            text = when (connection) {
+                                Connection.Checking -> "Connecting…"
+                                Connection.Connected -> "Connected · ${server.transportLabel}"
+                                Connection.ListUnavailable -> "Connected · Retrying"
+                                Connection.Reconnecting -> "Reconnecting…"
+                                Connection.Unreachable -> "PC unreachable"
+                            },
+                            color = if (connection == Connection.Unreachable) Noir.Danger else Noir.Silver,
+                            fontSize = 12.sp, lineHeight = 16.sp,
                         )
                     }
+                }
+                IconButton(onClick = { requestRefresh() }, enabled = !refreshing, modifier = Modifier.size(48.dp)) {
+                    if (refreshing) {
+                        CircularProgressIndicator(Modifier.size(20.dp), color = Noir.Ice, strokeWidth = 2.dp)
+                    } else {
+                        Icon(Icons.Rounded.Refresh, contentDescription = "Refresh", tint = Noir.Text)
+                    }
+                }
+                IconButton(onClick = { showSettings = true }, modifier = Modifier.size(48.dp)) {
+                    Icon(
+                        imageVector = if (hasUpdateBadge) Icons.Rounded.SystemUpdate else Icons.Rounded.Settings,
+                        contentDescription = "Settings",
+                        tint = if (hasUpdateBadge) Noir.Ok else Noir.Text,
+                    )
                 }
             }
 
@@ -421,50 +423,39 @@ fun ShelfScreen(
                     .weight(1f)
                     .fillMaxWidth(),
                 contentPadding = PaddingValues(
-                    start = 14.dp,
-                    end = 14.dp,
-                    top = 12.dp,
-                    bottom = if (transfers.isNotEmpty()) 210.dp else 40.dp,
+                    start = 20.dp, end = 20.dp, top = 16.dp, bottom = 24.dp,
                 ),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                // Big native Upload button + quick Text button
                 item(key = "upload-bar") {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(14.dp),
                         ) {
                             Button(
                                 onClick = { filePicker.launch(arrayOf("*/*")) },
-                                colors = ButtonDefaults.buttonColors(containerColor = Noir.Ink, contentColor = Noir.Bg),
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(50.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = Noir.Ice, contentColor = Noir.Bg),
+                                shape = RoundedCornerShape(18.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 14.dp),
+                                modifier = Modifier.weight(1.55f).heightIn(min = 56.dp),
                             ) {
                                 Icon(
-                                    imageVector = if (createFolder) Icons.Rounded.CreateNewFolder else Icons.Rounded.CloudUpload,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(19.dp),
+                                    if (createFolder) Icons.Rounded.CreateNewFolder else Icons.Rounded.CloudUpload,
+                                    contentDescription = null, modifier = Modifier.size(22.dp),
                                 )
-                                Spacer(Modifier.width(8.dp))
-                                Text(
-                                    text = if (createFolder) "UPLOAD FOLDER" else "UPLOAD FILES",
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 12.sp,
-                                    letterSpacing = 1.sp,
-                                )
+                                Spacer(Modifier.width(10.dp))
+                                Text(if (createFolder) "Upload folder" else "Upload files", fontWeight = FontWeight.Bold, fontSize = 15.sp)
                             }
-
-                            OutlinedButton(
+                            Button(
                                 onClick = { textComposerOpen = !textComposerOpen },
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier.height(50.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = Noir.PanelElevated, contentColor = Noir.Ink),
+                                shape = RoundedCornerShape(18.dp),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 14.dp),
+                                modifier = Modifier.weight(1f).heightIn(min = 56.dp),
                             ) {
-                                Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = null, modifier = Modifier.size(17.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("TEXT", fontWeight = FontWeight.Bold, fontSize = 11.5.sp, letterSpacing = 0.8.sp)
+                                Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = null, modifier = Modifier.size(19.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text("Text", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
                             }
                         }
 
@@ -490,8 +481,8 @@ fun ShelfScreen(
                                     minLines = 3,
                                     maxLines = 6,
                                     colors = OutlinedTextFieldDefaults.colors(
-                                        focusedBorderColor = Noir.LineStrong,
-                                        unfocusedBorderColor = Noir.Line,
+                                        focusedBorderColor = Noir.Ice,
+                                        unfocusedBorderColor = Color.Transparent,
                                         focusedTextColor = Noir.Ink,
                                         unfocusedTextColor = Noir.Text,
                                         focusedContainerColor = Noir.PanelSolid,
@@ -509,9 +500,9 @@ fun ShelfScreen(
                                         onClick = { textDraft = ""; textComposerOpen = false },
                                         shape = RoundedCornerShape(8.dp),
                                     ) {
-                                        Text("CANCEL", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                        Text("Cancel", fontSize = 14.sp, fontWeight = FontWeight.Bold)
                                     }
-                                    Spacer(Modifier.width(8.dp))
+                                    Spacer(Modifier.width(12.dp))
                                     Button(
                                         onClick = {
                                             val draft = textDraft.trim()
@@ -519,7 +510,7 @@ fun ShelfScreen(
                                                 textDraft = ""
                                                 textComposerOpen = false
                                                 TransferRepository.startUploadText(context, server, draft) {
-                                                    refreshShelf(silent = true)
+                                                    requestRefresh()
                                                 }
                                             }
                                         },
@@ -527,48 +518,39 @@ fun ShelfScreen(
                                         colors = ButtonDefaults.buttonColors(containerColor = Noir.Ink, contentColor = Noir.Bg),
                                         shape = RoundedCornerShape(8.dp),
                                     ) {
-                                        Text("SEND TEXT", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                        Text("Send text", fontSize = 14.sp, fontWeight = FontWeight.Bold)
                                     }
                                 }
                             }
                         }
 
-                        // Group as folder toggle + search box
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(Noir.Panel)
-                                .border(1.dp, Noir.Line, RoundedCornerShape(10.dp))
-                                .clickable { createFolder = !createFolder }
-                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                                .clip(RoundedCornerShape(14.dp))
+                                .toggleable(createFolder, role = Role.Switch) { createFolder = it }
+                                .padding(horizontal = 6.dp)
+                                .heightIn(min = 52.dp),
                             verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
-                            Checkbox(
+                            Icon(Icons.Rounded.FolderZip, null, tint = Noir.Silver, modifier = Modifier.size(22.dp))
+                            Text("Group files into a ZIP", color = Noir.Text, fontSize = 14.sp, modifier = Modifier.weight(1f))
+                            Switch(
                                 checked = createFolder,
-                                onCheckedChange = { createFolder = it },
-                                colors = CheckboxDefaults.colors(
-                                    checkedColor = Noir.Ink,
-                                    checkmarkColor = Noir.Bg,
-                                    uncheckedColor = Noir.LineStrong,
+                                onCheckedChange = null,
+                                colors = SwitchDefaults.colors(
+                                    checkedTrackColor = Noir.Ice, uncheckedTrackColor = Noir.PanelElevated,
+                                    uncheckedBorderColor = Noir.LineStrong, uncheckedThumbColor = Noir.Silver,
                                 ),
                             )
-                            Column {
-                                Text("Create Folder", color = Noir.Text, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                                Text(
-                                    "Group next upload selection as a ZIP folder.",
-                                    color = Noir.Muted,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 10.5.sp,
-                                )
-                            }
                         }
 
                         if (files.isNotEmpty()) {
                             OutlinedTextField(
                                 value = query,
                                 onValueChange = { query = it },
-                                placeholder = { Text("Search files…", color = Noir.Faint, fontFamily = FontFamily.Monospace, fontSize = 12.sp) },
+                                placeholder = { Text("Search files", color = Noir.Silver, fontSize = 14.sp) },
                                 leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, tint = Noir.Muted, modifier = Modifier.size(18.dp)) },
                                 trailingIcon = if (query.isNotEmpty()) {
                                     {
@@ -581,23 +563,26 @@ fun ShelfScreen(
                                 },
                                 singleLine = true,
                                 colors = OutlinedTextFieldDefaults.colors(
-                                    focusedBorderColor = Noir.LineStrong,
-                                    unfocusedBorderColor = Noir.Line,
+                                    focusedBorderColor = Noir.Ice,
+                                    unfocusedBorderColor = Color.Transparent,
                                     focusedTextColor = Noir.Ink,
                                     unfocusedTextColor = Noir.Text,
                                     focusedContainerColor = Noir.Panel,
                                     unfocusedContainerColor = Noir.Panel,
                                 ),
-                                shape = RoundedCornerShape(10.dp),
+                                shape = RoundedCornerShape(18.dp),
                                 modifier = Modifier.fillMaxWidth(),
                             )
                         }
                     }
                 }
 
+                item(key = "list-gap") { Spacer(Modifier.height(12.dp)) }
+
                 // Incoming uploads from PC (with live progress bar via SSE!)
                 items(pending, key = { "pending-${it.id}" }) { item ->
                     IncomingPlaceholderCard(item = item)
+                    Spacer(Modifier.height(12.dp))
                 }
 
                 if (visibleFiles.isEmpty() && pending.isEmpty()) {
@@ -611,11 +596,15 @@ fun ShelfScreen(
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
-                                text = if (files.isEmpty()) "NO FILES ON THE SHELF" else "NO FILES MATCH YOUR SEARCH",
-                                color = Noir.Faint,
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 12.sp,
-                                letterSpacing = 1.sp,
+                                text = when {
+                                    files.isNotEmpty() -> "No files match your search"
+                                    connection == Connection.Connected -> "No files on the shelf"
+                                    connection == Connection.Unreachable -> "Check that WaterDrop is open on your PC."
+                                    connection == Connection.ListUnavailable -> "Couldn’t load files. Retrying…"
+                                    else -> "Connecting to your PC…"
+                                },
+                                color = Noir.Silver,
+                                fontSize = 14.sp,
                             )
                         }
                     }
@@ -631,7 +620,7 @@ fun ShelfScreen(
                         onDownload = {
                             view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                             TransferRepository.startDownload(context, server, file) {
-                                refreshShelf(silent = true)
+                                requestRefresh()
                             }
                         },
                         onCopyText = {
@@ -652,7 +641,7 @@ fun ShelfScreen(
                                 runCatching { api.deleteFile(server.activeUrl, file.id) }
                                     .onSuccess {
                                         showNotice("Deleted")
-                                        refreshShelf(silent = true)
+                                        requestRefresh()
                                     }
                                     .onFailure { showNotice(it.message ?: "Delete failed", isWarn = true) }
                             }
@@ -660,16 +649,14 @@ fun ShelfScreen(
                     )
                 }
             }
-        }
 
-        // Always-visible floating Transfer Dock at bottom of screen
-        TransferDock(
-            transfers = transfers,
-            onCancel = { TransferRepository.cancel(it) },
-            onRetry = { TransferRepository.retry(it) },
-            onDismiss = { TransferRepository.dismiss(it) },
-            modifier = Modifier.align(Alignment.BottomCenter),
-        )
+            TransferDock(
+                transfers = transfers,
+                onCancel = { TransferRepository.cancel(it) },
+                onRetry = { TransferRepository.retry(it) },
+                onDismiss = { TransferRepository.dismiss(it) },
+            )
+        }
     }
 }
 
@@ -734,205 +721,129 @@ private fun NativeFileCard(
     val dlDone = activeDownload?.status == TransferStatus.DONE
     val dlIndeterminate = dlActive && (activeDownload?.loadedBytes ?: 0L) <= 0L
 
-    val borderColor = when {
-        dlDone -> Color(0x668FB89A)
-        dlActive -> Color(0x66A9D4F2)
-        else -> Noir.Line
-    }
-    val cardBg = when {
-        dlDone -> Brush.verticalGradient(listOf(Color(0x168FB89A), Noir.Panel))
-        dlActive -> Brush.verticalGradient(listOf(Color(0x16A9D4F2), Noir.Panel))
-        else -> Brush.verticalGradient(listOf(Noir.Panel, Noir.Panel))
+    var menuOpen by remember { mutableStateOf(false) }
+
+    if (confirmingDelete) {
+        AlertDialog(
+            onDismissRequest = onCancelDelete,
+            title = { Text("Delete from shelf?") },
+            text = { Text(file.name) },
+            confirmButton = {
+                TextButton(onClick = onConfirmDelete) { Text("Delete", color = Noir.Danger) }
+            },
+            dismissButton = { TextButton(onClick = onCancelDelete) { Text("Cancel") } },
+        )
     }
 
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .background(cardBg)
-            .border(1.dp, borderColor, RoundedCornerShape(12.dp))
-            .clickable(onClick = onPreview),
-    ) {
+    Column {
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(12.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.fillMaxWidth().heightIn(min = 88.dp),
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            // File thumbnail / icon tile
-            Box(
+            Row(
                 modifier = Modifier
-                    .size(78.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(if (file.isFolder) Color(0x1E8FB89A) else Noir.PanelSolid)
-                    .border(1.dp, Noir.Line, RoundedCornerShape(10.dp)),
-                contentAlignment = Alignment.Center,
+                    .weight(1f)
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable(onClickLabel = "Preview", onClick = onPreview)
+                    .padding(vertical = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                if (file.isImage) {
-                    AsyncImage(
-                        model = WaterDropApi.joinUrl(baseUrl, "api/files/${file.id}/preview"),
-                        contentDescription = file.name,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                } else {
-                    Icon(
-                        imageVector = fileIconFor(file),
-                        contentDescription = null,
-                        tint = if (file.isFolder) Noir.Ink else Noir.Silver,
-                        modifier = Modifier.size(30.dp),
-                    )
+                val tint = when {
+                    file.isFolder -> Noir.Ok
+                    file.isPdf -> Noir.Danger
+                    file.isText || file.isVideo -> Noir.Ice
+                    else -> Noir.Silver
                 }
-                val badge = when {
-                    file.isFolder -> "ZIP"
-                    file.isVideo -> "VIDEO"
-                    file.isPdf -> "PDF"
-                    else -> null
+                Box(
+                    modifier = Modifier.size(46.dp).clip(RoundedCornerShape(14.dp)).background(tint.copy(alpha = 0.12f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (file.isImage) {
+                        AsyncImage(
+                            model = WaterDropApi.joinUrl(baseUrl, "api/files/${file.id}/preview"),
+                            contentDescription = null,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    } else {
+                        Icon(fileIconFor(file), null, tint = tint, modifier = Modifier.size(24.dp))
+                    }
                 }
-                if (badge != null) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    // Reserve the extension even when the name is too long for one line.
+                    val suffix = file.name.substringAfterLast('.', "")
+                        .takeIf { !file.isFolder && it.length in 1..6 }?.let { ".$it" }.orEmpty()
+                    Row(Modifier.clearAndSetSemantics { contentDescription = file.name }) {
+                        Text(
+                            text = file.name.removeSuffix(suffix),
+                            color = Noir.Ink, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, lineHeight = 20.sp,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false),
+                        )
+                        if (suffix.isNotEmpty()) {
+                            Text(suffix, color = Noir.Ink, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, lineHeight = 20.sp, maxLines = 1)
+                        }
+                    }
                     Text(
-                        text = badge,
-                        color = Noir.Ink,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 9.sp,
-                        modifier = Modifier
-                            .align(Alignment.BottomStart)
-                            .padding(5.dp)
-                            .clip(RoundedCornerShape(4.dp))
-                            .background(Color(0xCC08080A))
-                            .border(1.dp, Noir.LineStrong, RoundedCornerShape(4.dp))
-                            .padding(horizontal = 4.dp, vertical = 2.dp),
+                        text = buildString {
+                            if (file.isFolder) append("${file.itemCount} files · ")
+                            append(formatBytes(file.size))
+                            append(" · ")
+                            append(formatTimeLeft(file.expiresAt))
+                            if (file.downloads > 0) append(" · ↓${file.downloads}")
+                        },
+                        color = Noir.Silver, fontSize = 12.sp, lineHeight = 16.sp,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
-
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+            IconButton(
+                onClick = onDownload, enabled = !dlActive, modifier = Modifier.size(48.dp),
             ) {
-                Text(
-                    text = file.name,
-                    color = Noir.Ink,
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 14.sp,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-
-                Text(
-                    text = buildString {
-                        if (file.isFolder) append("${file.itemCount} files · ")
-                        append(formatBytes(file.size))
-                        append(" · ")
-                        append(formatTimeLeft(file.expiresAt))
-                        append(" · ↓${file.downloads}")
-                    },
-                    color = Noir.Muted,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 10.5.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                Box(
+                    modifier = Modifier.size(40.dp).background(if (dlDone) Noir.OkSoft else Noir.IceSoft, CircleShape),
+                    contentAlignment = Alignment.Center,
                 ) {
-                    Button(
-                        onClick = onDownload,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = when {
-                                dlDone -> Noir.Ok
-                                dlActive -> Noir.IceBright
-                                else -> Noir.Ink
-                            },
-                            contentColor = Noir.Bg,
-                        ),
-                        shape = RoundedCornerShape(7.dp),
-                        contentPadding = PaddingValues(horizontal = 11.dp, vertical = 6.dp),
-                        modifier = Modifier.height(32.dp),
-                    ) {
-                        Icon(
-                            imageVector = when {
-                                dlDone -> Icons.Rounded.Check
-                                dlActive -> Icons.Rounded.ArrowDownward
-                                else -> Icons.Rounded.Download
-                            },
-                            contentDescription = null,
-                            modifier = Modifier.size(14.dp),
-                        )
-                        Spacer(Modifier.width(5.dp))
-                        Text(
-                            text = when {
-                                dlDone -> "SAVED"
-                                dlActive -> {
-                                    val pct = activeDownload?.progressPercent ?: 0.0
-                                    if (pct > 0.0) formatPercent(pct) else "STARTING…"
-                                }
-                                else -> "GET"
-                            },
-                            fontWeight = FontWeight.Bold,
-                            fontFamily = if (dlActive) FontFamily.Monospace else FontFamily.SansSerif,
-                            fontSize = 11.sp,
-                            letterSpacing = 0.8.sp,
-                        )
-                    }
-
+                    Icon(
+                        imageVector = when {
+                            dlDone -> Icons.Rounded.Check
+                            dlActive -> Icons.Rounded.ArrowDownward
+                            else -> Icons.Rounded.Download
+                        },
+                        contentDescription = when {
+                            dlDone -> "Saved ${file.name}"
+                            dlActive -> "Downloading ${file.name}"
+                            else -> "Download ${file.name}"
+                        },
+                        tint = if (dlDone) Noir.Ok else Noir.Ice,
+                        modifier = Modifier.size(22.dp),
+                    )
+                }
+            }
+            Box {
+                IconButton(onClick = { menuOpen = true }, modifier = Modifier.size(48.dp)) {
+                    Icon(Icons.Rounded.MoreVert, contentDescription = "More options for ${file.name}", tint = Noir.Silver)
+                }
+                DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }, containerColor = Noir.PanelElevated) {
                     if (file.isText) {
-                        OutlinedButton(
-                            onClick = onCopyText,
-                            shape = RoundedCornerShape(7.dp),
-                            contentPadding = PaddingValues(horizontal = 9.dp, vertical = 4.dp),
-                            modifier = Modifier.height(32.dp),
-                        ) {
-                            Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(13.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("COPY", fontWeight = FontWeight.Bold, fontSize = 10.5.sp)
-                        }
+                        DropdownMenuItem(
+                            text = { Text("Copy text") },
+                            leadingIcon = { Icon(Icons.Rounded.ContentCopy, null) },
+                            onClick = { menuOpen = false; onCopyText() },
+                        )
                     }
-
-                    Spacer(Modifier.weight(1f))
-
-                    if (confirmingDelete) {
-                        IconButton(
-                            onClick = onConfirmDelete,
-                            modifier = Modifier
-                                .size(32.dp)
-                                .clip(RoundedCornerShape(7.dp))
-                                .background(Noir.DangerSoft)
-                                .border(1.dp, Noir.Danger, RoundedCornerShape(7.dp)),
-                        ) {
-                            Icon(Icons.Rounded.Check, contentDescription = "Confirm delete", tint = Noir.Danger, modifier = Modifier.size(16.dp))
-                        }
-                        IconButton(
-                            onClick = onCancelDelete,
-                            modifier = Modifier
-                                .size(32.dp)
-                                .clip(RoundedCornerShape(7.dp))
-                                .background(Noir.PanelSolid)
-                                .border(1.dp, Noir.LineStrong, RoundedCornerShape(7.dp)),
-                        ) {
-                            Icon(Icons.Rounded.Close, contentDescription = "Cancel delete", tint = Noir.Silver, modifier = Modifier.size(16.dp))
-                        }
-                    } else {
-                        IconButton(
-                            onClick = onRequestDelete,
-                            modifier = Modifier
-                                .size(32.dp)
-                                .clip(RoundedCornerShape(7.dp))
-                                .background(Noir.PanelSolid)
-                                .border(1.dp, Noir.Line, RoundedCornerShape(7.dp)),
-                        ) {
-                            Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete", tint = Noir.Muted, modifier = Modifier.size(16.dp))
-                        }
-                    }
+                    DropdownMenuItem(
+                        text = { Text("Delete", color = Noir.Danger) },
+                        leadingIcon = { Icon(Icons.Rounded.DeleteOutline, null, tint = Noir.Danger) },
+                        onClick = { menuOpen = false; onRequestDelete() },
+                    )
                 }
             }
         }
-
-        // Inline luminous bottom progress rail right on the FileCard itself!
         if (dlActive || dlDone) {
             LuminousProgressTrack(
                 fraction = activeDownload?.progressFraction ?: 0f,
@@ -942,8 +853,9 @@ private fun NativeFileCard(
                 isError = false,
                 isIndeterminate = dlIndeterminate,
                 heightDp = 3,
-                modifier = Modifier.align(Alignment.BottomCenter),
             )
+        } else {
+            HorizontalDivider(color = Noir.Line)
         }
     }
 }

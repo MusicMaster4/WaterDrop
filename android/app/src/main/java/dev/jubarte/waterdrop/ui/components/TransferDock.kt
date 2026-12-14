@@ -29,7 +29,6 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -115,7 +114,6 @@ fun TransferDock(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .navigationBarsPadding()
                 .padding(horizontal = 10.dp, vertical = 8.dp)
                 .clip(RoundedCornerShape(14.dp))
                 .background(Color(0xF2121216))
@@ -127,6 +125,7 @@ fun TransferDock(
                         .fillMaxWidth()
                         .background(Color(0x0AF7F8FA))
                         .clickable { collapsed = !collapsed }
+                        .heightIn(min = 48.dp)
                         .padding(horizontal = 12.dp, vertical = 9.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -263,7 +262,7 @@ private fun TransferCard(
                 IconButton(
                     onClick = onRetry,
                     modifier = Modifier
-                        .size(28.dp)
+                        .size(48.dp)
                         .clip(RoundedCornerShape(7.dp))
                         .background(Color(0x0FF7F8FA)),
                 ) {
@@ -271,7 +270,7 @@ private fun TransferCard(
                         imageVector = Icons.Rounded.Refresh,
                         contentDescription = "Retry",
                         tint = Noir.Ink,
-                        modifier = Modifier.size(15.dp),
+                        modifier = Modifier.size(20.dp),
                     )
                 }
             }
@@ -279,7 +278,7 @@ private fun TransferCard(
             IconButton(
                 onClick = if (isActive) onCancel else onDismiss,
                 modifier = Modifier
-                    .size(28.dp)
+                    .size(48.dp)
                     .clip(RoundedCornerShape(7.dp))
                     .background(Color(0x0FF7F8FA)),
             ) {
@@ -287,7 +286,7 @@ private fun TransferCard(
                     imageVector = Icons.Rounded.Close,
                     contentDescription = if (isActive) "Cancel" else "Dismiss",
                     tint = Noir.Silver,
-                    modifier = Modifier.size(15.dp),
+                    modifier = Modifier.size(20.dp),
                 )
             }
         }

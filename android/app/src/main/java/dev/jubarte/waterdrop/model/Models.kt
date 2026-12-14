@@ -10,10 +10,10 @@ data class PairedServer(
 ) {
     fun allEndpoints(): List<String> =
         buildList {
+            if (activeUrl.isNotBlank()) add(activeUrl)
             if (!directUrl.isNullOrBlank()) add(directUrl)
             addAll(httpsUrls.filter { it.isNotBlank() })
             if (!serveUrl.isNullOrBlank()) add(serveUrl)
-            if (activeUrl.isNotBlank()) add(activeUrl)
         }.distinct()
 }
 

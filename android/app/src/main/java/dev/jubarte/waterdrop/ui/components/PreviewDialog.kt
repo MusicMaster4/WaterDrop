@@ -12,6 +12,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
@@ -80,14 +84,20 @@ fun PreviewDialog(
         }
     }
 
+    // A full-width dialog can be measured with unbounded height. Cap the
+    // preview to the activity's safe area, leaving space for both actions.
+    val screenHeight = LocalConfiguration.current.screenHeightDp.dp
+    val insets = WindowInsets.safeDrawing.asPaddingValues()
     Dialog(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 28.dp)
+                .heightIn(max = screenHeight)
+                .padding(insets)
+                .padding(horizontal = 14.dp, vertical = 16.dp)
                 .clip(RoundedCornerShape(14.dp))
                 .background(Noir.PanelSolid)
                 .border(1.dp, Noir.LineStrong, RoundedCornerShape(14.dp)),
@@ -104,7 +114,8 @@ fun PreviewDialog(
                         color = Noir.Ink,
                         fontWeight = FontWeight.Bold,
                         fontSize = 15.sp,
-                        maxLines = 1,
+                        maxLines = 2,
+                        lineHeight = 20.sp,
                         overflow = TextOverflow.Ellipsis,
                     )
                     Spacer(Modifier.height(2.dp))
@@ -127,7 +138,8 @@ fun PreviewDialog(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 220.dp, max = 440.dp)
+                    .weight(1f, fill = false)
+                    .heightIn(min = 160.dp, max = 440.dp)
                     .background(Color(0xFF050506)),
                 contentAlignment = Alignment.Center,
             ) {
@@ -230,20 +242,21 @@ fun PreviewDialog(
 
             HorizontalDivider(color = Noir.Line)
 
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 14.dp, vertical = 12.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 if (file.isText && !textBody.isNullOrEmpty()) {
                     OutlinedButton(
                         onClick = { onCopyText(textBody!!) },
-                        shape = RoundedCornerShape(8.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                     ) {
-                        Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("COPY", fontWeight = FontWeight.Bold, fontSize = 11.sp, letterSpacing = 0.8.sp)
+                        Text("Copy text", fontWeight = FontWeight.Bold, fontSize = 14.sp)
                     }
                 }
                 Button(
@@ -252,11 +265,12 @@ fun PreviewDialog(
                         onDismiss()
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = Noir.Ink, contentColor = Noir.Bg),
-                    shape = RoundedCornerShape(8.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                 ) {
-                    Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(15.dp))
+                    Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("DOWNLOAD", fontWeight = FontWeight.Bold, fontSize = 11.sp, letterSpacing = 0.8.sp)
+                    Text("Download", fontWeight = FontWeight.Bold, fontSize = 14.sp)
                 }
             }
         }

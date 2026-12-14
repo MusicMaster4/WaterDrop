@@ -6,13 +6,17 @@ import dev.jubarte.waterdrop.model.PendingUpload
 import dev.jubarte.waterdrop.model.ProbeResult
 import dev.jubarte.waterdrop.model.ShelfFile
 import dev.jubarte.waterdrop.transfer.TransferHttpClient
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -28,6 +32,12 @@ data class ShelfSnapshot(
     val pending: List<PendingUpload>,
 )
 
+sealed interface ShelfResult {
+    data class Loaded(val server: PairedServer, val snapshot: ShelfSnapshot) : ShelfResult
+    data object ListUnavailable : ShelfResult
+    data object Unreachable : ShelfResult
+}
+
 sealed class SseEvent {
     data object FilesChanged : SseEvent()
     data class UploadProgress(val id: String, val receivedBytes: Long, val totalSize: Long) : SseEvent()
@@ -41,6 +51,7 @@ class WaterDropApi(
 
     private val probeClient: OkHttpClient by lazy {
         client.newBuilder()
+            .callTimeout(5, TimeUnit.SECONDS)
             .connectTimeout(3500, TimeUnit.MILLISECONDS)
             .readTimeout(3500, TimeUnit.MILLISECONDS)
             .build()
@@ -68,9 +79,11 @@ class WaterDropApi(
         )
 
         // Discover any additional direct URLs from /api/info if reachable.
-        val info = runCatching { fetchNetworkDiscovery(best.baseUrl) }.getOrNull()
+        val info = withContext(Dispatchers.IO) {
+            runCatching { fetchNetworkDiscovery(best.baseUrl) }.getOrNull()
+        }
         val directUrl = info?.first ?: parsed.directUrl
-        val httpsUrls = (info?.second ?: parsed.httpsUrls).distinct()
+        val httpsUrls = (info?.second.orEmpty() + parsed.httpsUrls).distinct()
         val serveUrl = info?.third ?: parsed.serveUrl
 
         PairedServer(
@@ -85,11 +98,8 @@ class WaterDropApi(
 
     suspend fun probeEndpoint(baseUrl: String, label: String): ProbeResult? = withContext(Dispatchers.IO) {
         val startMs = System.currentTimeMillis()
-        val request = Request.Builder()
-            .url(joinUrl(baseUrl, "api/ping"))
-            .get()
-            .build()
         runCatching {
+            val request = Request.Builder().url(joinUrl(baseUrl, "api/ping")).build()
             probeClient.newCall(request).execute().use { res ->
                 if (!res.isSuccessful) return@use null
                 val body = res.body?.string().orEmpty()
@@ -112,7 +122,7 @@ class WaterDropApi(
             if (!res.isSuccessful) return@use null
             val json = JSONObject(res.body?.string().orEmpty())
             val net = json.optJSONObject("network") ?: return@use null
-            val direct = net.optString("directUrl", "").takeIf { it.isNotBlank() }
+            val direct = net.optString("directUrl").takeUnless { net.isNull("directUrl") || it.isBlank() }
             val httpsList = buildList {
                 val arr = net.optJSONArray("httpsDirectUrls") ?: JSONArray()
                 for (i in 0 until arr.length()) {
@@ -121,12 +131,39 @@ class WaterDropApi(
                 }
             }
             val serve = if (net.optBoolean("servePathConfigured", false)) {
-                net.optString("serveUrl", "").takeIf { it.isNotBlank() }
+                net.optString("serveUrl").takeUnless { net.isNull("serveUrl") || it.isBlank() }
             } else {
                 null
             }
             Triple(direct, httpsList, serve)
         }
+    }
+
+    // A failed list request alone says nothing about PC reachability. Check
+    // the paired routes and only switch once the new route serves a valid list.
+    suspend fun refreshShelf(server: PairedServer): ShelfResult = coroutineScope {
+        suspend fun load(candidate: PairedServer): ShelfResult.Loaded? = try {
+            ShelfResult.Loaded(candidate, fetchFiles(candidate.activeUrl))
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
+
+        load(server)?.let { return@coroutineScope it }
+        val routes = ParsedPairing(server.name, server.directUrl, server.httpsUrls, server.serveUrl)
+            .candidateEndpoints() + (server.activeUrl to server.transportLabel)
+        val reachable = routes.distinctBy { it.first }.map { (url, label) ->
+            async { probeEndpoint(url, label) }
+        }.awaitAll().filterNotNull()
+        if (reachable.isEmpty()) return@coroutineScope ShelfResult.Unreachable
+
+        // Retry the current route last in case a proxy can ping but cannot list.
+        for (route in reachable.sortedBy { it.baseUrl == server.activeUrl }) {
+            val candidate = server.copy(activeUrl = route.baseUrl, transportLabel = route.transportLabel)
+            load(candidate)?.let { return@coroutineScope it }
+        }
+        ShelfResult.ListUnavailable
     }
 
     suspend fun fetchFiles(baseUrl: String): ShelfSnapshot = withContext(Dispatchers.IO) {
@@ -135,10 +172,12 @@ class WaterDropApi(
             .header("Cache-Control", "no-store")
             .get()
             .build()
-        client.newCall(req).execute().use { res ->
+        val call = client.newCall(req)
+        call.timeout().timeout(12, TimeUnit.SECONDS)
+        call.execute().use { res ->
             if (!res.isSuccessful) throw IOException("HTTP ${res.code}")
             val json = JSONObject(res.body?.string().orEmpty())
-            val filesJson = json.optJSONArray("files") ?: JSONArray()
+            val filesJson = json.getJSONArray("files")
             val pendingJson = json.optJSONArray("pending") ?: JSONArray()
 
             val files = buildList {
@@ -263,29 +302,42 @@ class WaterDropApi(
                     .header("Accept", "text/event-stream")
                     .get()
                     .build()
-                sseClient.newCall(req).execute().use { res ->
-                    if (!res.isSuccessful) throw IOException("SSE HTTP ${res.code}")
-                    val source = res.body?.source() ?: throw IOException("Empty SSE body")
-                    var currentEvent = ""
-                    val dataBuilder = StringBuilder()
+                val call = sseClient.newCall(req)
+                // Closing the socket unblocks readUtf8Line when the screen stops or switches routes.
+                val closer = launch(start = CoroutineStart.UNDISPATCHED) {
+                    try {
+                        awaitCancellation()
+                    } finally {
+                        call.cancel()
+                    }
+                }
+                try {
+                    call.execute().use { res ->
+                        if (!res.isSuccessful) throw IOException("SSE HTTP ${res.code}")
+                        val source = res.body?.source() ?: throw IOException("Empty SSE body")
+                        var currentEvent = ""
+                        val dataBuilder = StringBuilder()
 
-                    while (currentCoroutineContext().isActive) {
-                        val line = source.readUtf8Line() ?: break
-                        when {
-                            line.isEmpty() -> {
-                                if (currentEvent.isNotEmpty() && dataBuilder.isNotEmpty()) {
-                                    dispatchSse(currentEvent, dataBuilder.toString(), onEvent)
+                        while (currentCoroutineContext().isActive) {
+                            val line = source.readUtf8Line() ?: break
+                            when {
+                                line.isEmpty() -> {
+                                    if (currentEvent.isNotEmpty() && dataBuilder.isNotEmpty()) {
+                                        dispatchSse(currentEvent, dataBuilder.toString(), onEvent)
+                                    }
+                                    currentEvent = ""
+                                    dataBuilder.setLength(0)
                                 }
-                                currentEvent = ""
-                                dataBuilder.setLength(0)
-                            }
-                            line.startsWith("event:") -> currentEvent = line.substring(6).trim()
-                            line.startsWith("data:") -> {
-                                if (dataBuilder.isNotEmpty()) dataBuilder.append('\n')
-                                dataBuilder.append(line.substring(5).trim())
+                                line.startsWith("event:") -> currentEvent = line.substring(6).trim()
+                                line.startsWith("data:") -> {
+                                    if (dataBuilder.isNotEmpty()) dataBuilder.append('\n')
+                                    dataBuilder.append(line.substring(5).trim())
+                                }
                             }
                         }
                     }
+                } finally {
+                    closer.cancel()
                 }
             } catch (_: Exception) {
                 // Reconnect softly on temporary drop.

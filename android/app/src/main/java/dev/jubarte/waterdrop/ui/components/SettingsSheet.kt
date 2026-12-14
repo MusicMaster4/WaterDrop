@@ -7,12 +7,14 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.LinkOff
@@ -26,6 +28,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -58,6 +61,7 @@ fun SettingsSheet(
 ) {
     ModalBottomSheet(
         onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         containerColor = Noir.PanelSolid,
         contentColor = Noir.Text,
     ) {
@@ -65,16 +69,16 @@ fun SettingsSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 18.dp)
                 .padding(bottom = 22.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Text(
-                text = "SETTINGS",
-                color = Noir.Muted,
-                fontFamily = FontFamily.Monospace,
-                fontSize = 11.sp,
-                letterSpacing = 1.6.sp,
+                text = "Settings",
+                color = Noir.Ink,
+                fontSize = 20.sp,
+                fontWeight = FontWeight.Bold,
             )
 
             // Paired PC section
@@ -117,18 +121,18 @@ fun SettingsSheet(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     OutlinedButton(
                         onClick = {
                             onDismiss()
                             onScanRepair()
                         },
                         shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                     ) {
                         Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, modifier = Modifier.size(15.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("RE-PAIR QR", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        Text("Scan a new QR code", fontSize = 14.sp, fontWeight = FontWeight.Bold)
                     }
                     OutlinedButton(
                         onClick = {
@@ -136,10 +140,11 @@ fun SettingsSheet(
                             onUnpair()
                         },
                         shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                     ) {
                         Icon(Icons.Rounded.LinkOff, contentDescription = null, tint = Noir.Danger, modifier = Modifier.size(15.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("UNPAIR", color = Noir.Danger, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        Text("Unpair PC", color = Noir.Danger, fontSize = 14.sp, fontWeight = FontWeight.Bold)
                     }
                 }
             }
@@ -154,40 +159,26 @@ fun SettingsSheet(
                     .padding(14.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                Text(
+                    text = "WaterDrop v${AppUpdater.formatDisplayVersion(BuildConfig.VERSION_NAME)}",
+                    color = Noir.Ink,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 15.sp,
+                )
+                Text(
+                    text = if (BuildConfig.UPDATE_CHANNEL == "testing") "Beta channel" else "Stable channel",
+                    color = Noir.Silver,
+                    fontSize = 13.sp,
+                )
+                OutlinedButton(
+                    onClick = onCheckUpdate,
+                    enabled = updateState !is UpdateState.Checking && updateState !is UpdateState.Downloading,
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                 ) {
-                    Column {
-                        Text(
-                            text = "WaterDrop v${AppUpdater.formatDisplayVersion(BuildConfig.VERSION_NAME)}",
-                            color = Noir.Ink,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 13.sp,
-                        )
-                        val channelLabel = if (BuildConfig.UPDATE_CHANNEL == "testing") {
-                            "Channel: beta (testing branch)"
-                        } else {
-                            "Channel: stable (main branch)"
-                        }
-                        Text(
-                            text = channelLabel,
-                            color = Noir.Muted,
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 11.sp,
-                        )
-                    }
-                    OutlinedButton(
-                        onClick = onCheckUpdate,
-                        enabled = updateState !is UpdateState.Checking && updateState !is UpdateState.Downloading,
-                        shape = RoundedCornerShape(8.dp),
-                    ) {
-                        Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(14.dp))
-                        Spacer(Modifier.width(5.dp))
-                        Text("CHECK", fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                    }
+                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Check for updates", fontSize = 14.sp, fontWeight = FontWeight.Bold)
                 }
 
                 when (updateState) {
@@ -272,8 +263,8 @@ fun SettingsSheet(
             }
 
             Text(
-                text = "Downloads are saved to Downloads/WaterDrop with up to 16× parallel WireGuard streams.",
-                color = Noir.Faint,
+                text = "Files are saved to Downloads/WaterDrop.",
+                color = Noir.Silver,
                 fontFamily = FontFamily.Monospace,
                 fontSize = 11.sp,
             )

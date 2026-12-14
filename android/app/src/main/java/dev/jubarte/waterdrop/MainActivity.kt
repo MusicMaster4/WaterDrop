@@ -18,8 +18,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
+import androidx.core.content.IntentCompat
 import dev.jubarte.waterdrop.data.PairingParser
 import dev.jubarte.waterdrop.data.PairingStore
+import dev.jubarte.waterdrop.data.ParsedPairing
 import dev.jubarte.waterdrop.data.WaterDropApi
 import dev.jubarte.waterdrop.model.PairedServer
 import dev.jubarte.waterdrop.model.UpdateState
@@ -57,7 +59,9 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        handleIntent(intent)
+        if (intent.action == Intent.ACTION_VIEW || savedInstanceState?.getBoolean("shareConsumed") != true) {
+            handleIntent(intent)
+        }
 
         val pairingStore = PairingStore(applicationContext)
         val api = WaterDropApi()
@@ -69,6 +73,10 @@ class MainActivity : ComponentActivity() {
                 var pairingError by remember { mutableStateOf<String?>(null) }
                 var showRepairScanner by remember { mutableStateOf(false) }
                 var updateState by remember { mutableStateOf<UpdateState>(UpdateState.Idle) }
+
+                LaunchedEffect(pairedServer?.name) {
+                    PcShareShortcut.sync(applicationContext, pairedServer?.name)
+                }
 
                 val pairUri by incomingPairUri
                 val shareUris by incomingShareUris
@@ -127,10 +135,24 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
+                // Refresh old pairings once on launch. Never overwrite a newer QR pairing
+                // or a route already recovered by the shelf while discovery was running.
+                LaunchedEffect(Unit) {
+                    val saved = pairedServer ?: return@LaunchedEffect
+                    val parsed = ParsedPairing(saved.name, saved.directUrl, saved.httpsUrls, saved.serveUrl)
+                    val updated = api.resolveBestServer(parsed) ?: return@LaunchedEffect
+                    if (updated.activeUrl != saved.activeUrl) {
+                        runCatching { api.fetchFiles(updated.activeUrl) }.getOrNull() ?: return@LaunchedEffect
+                    }
+                    if (pairedServer == saved && updated != saved) {
+                        pairingStore.save(updated)
+                        pairedServer = updated
+                    }
+                }
+
                 // Handle deep-link `waterdrop://pair?...` scanned from system camera.
                 LaunchedEffect(pairUri) {
                     val raw = pairUri ?: return@LaunchedEffect
-                    incomingPairUri.value = null
                     val parsed = PairingParser.parse(raw)
                     if (parsed != null) {
                         val resolved = api.resolveBestServer(parsed)
@@ -139,25 +161,11 @@ class MainActivity : ComponentActivity() {
                             pairedServer = resolved
                             pairingError = null
                         } else {
-                            pairingError = "Could not connect to the PC from that QR code. Make sure Tailscale is on."
+                            pairingError = "Could not connect to the PC from that QR code. Check that WaterDrop is running."
                         }
                     }
-                }
-
-                // Re-probe fastest endpoint in background whenever app opens already paired.
-                LaunchedEffect(pairedServer?.activeUrl) {
-                    val current = pairedServer ?: return@LaunchedEffect
-                    val parsed = dev.jubarte.waterdrop.data.ParsedPairing(
-                        name = current.name,
-                        directUrl = current.directUrl,
-                        httpsUrls = current.httpsUrls,
-                        serveUrl = current.serveUrl,
-                    )
-                    val refreshed = api.resolveBestServer(parsed)
-                    if (refreshed != null && refreshed != current) {
-                        pairingStore.save(refreshed)
-                        pairedServer = refreshed
-                    }
+                    incomingPairUri.value = null
+                    if (intent.action == Intent.ACTION_VIEW) setIntent(Intent(Intent.ACTION_MAIN))
                 }
 
                 if (showRepairScanner) {
@@ -193,9 +201,14 @@ class MainActivity : ComponentActivity() {
                         server = activeServer,
                         api = api,
                         updateState = updateState,
+                        onRouteChanged = { updated ->
+                            pairingStore.save(updated)
+                            pairedServer = updated
+                        },
                         sharedUris = shareUris,
                         sharedText = shareText,
                         onConsumeShares = {
+                            PcShareShortcut.reportShare(applicationContext)
                             incomingShareUris.value = emptyList()
                             incomingShareText.value = null
                         },
@@ -213,6 +226,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean("shareConsumed", incomingShareUris.value.isEmpty() && incomingShareText.value == null)
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
@@ -228,39 +246,24 @@ class MainActivity : ComponentActivity() {
                     incomingPairUri.value = data
                 }
             }
-            Intent.ACTION_SEND -> {
-                val streamUri = getParcelableUri(intent, Intent.EXTRA_STREAM)
-                if (streamUri != null) {
-                    incomingShareUris.value = listOf(streamUri)
+            Intent.ACTION_SEND, Intent.ACTION_SEND_MULTIPLE -> {
+                val streams = if (intent.action == Intent.ACTION_SEND_MULTIPLE) {
+                    IntentCompat.getParcelableArrayListExtra(intent, Intent.EXTRA_STREAM, Uri::class.java).orEmpty()
                 } else {
-                    val shared = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim()
-                    if (!shared.isNullOrEmpty()) {
-                        incomingShareText.value = shared
-                    }
+                    listOfNotNull(IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java))
                 }
-            }
-            Intent.ACTION_SEND_MULTIPLE -> {
-                val uris = getParcelableUriList(intent, Intent.EXTRA_STREAM)
-                if (uris.isNotEmpty()) {
-                    incomingShareUris.value = uris
-                }
+                // Some share providers supply only ClipData. Prefer streams over captions
+                // and avoid uploading the same attachment through both representations.
+                val clip = intent.clipData
+                val items = if (clip == null) emptyList() else List(clip.itemCount) { clip.getItemAt(it) }
+                val uris = streams.ifEmpty { items.mapNotNull { it.uri } }
+                incomingShareUris.value = uris.filter { it.scheme == "content" }.distinct()
+                incomingShareText.value = if (uris.isEmpty()) {
+                    val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
+                        ?: items.mapNotNull { it.text }.joinToString("\n")
+                    text.trim().takeIf { it.isNotEmpty() }
+                } else null
             }
         }
     }
-
-    @Suppress("DEPRECATION")
-    private fun getParcelableUri(intent: Intent, key: String): Uri? =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            intent.getParcelableExtra(key, Uri::class.java)
-        } else {
-            intent.getParcelableExtra(key)
-        }
-
-    @Suppress("DEPRECATION")
-    private fun getParcelableUriList(intent: Intent, key: String): List<Uri> =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            intent.getParcelableArrayListExtra(key, Uri::class.java)?.toList().orEmpty()
-        } else {
-            intent.getParcelableArrayListExtra<Uri>(key)?.toList().orEmpty()
-        }
 }

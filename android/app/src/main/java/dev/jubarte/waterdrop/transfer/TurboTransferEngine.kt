@@ -1143,7 +1143,7 @@ class TurboTransferEngine(
 fun queryUriMeta(context: Context, uri: Uri): Triple<String, Long, String> {
     var name = uri.lastPathSegment?.substringAfterLast('/') ?: "file-${System.currentTimeMillis()}"
     var size = -1L
-    val mime = context.contentResolver.getType(uri) ?: "application/octet-stream"
+    val mime = runCatching { context.contentResolver.getType(uri) }.getOrNull() ?: "application/octet-stream"
     runCatching {
         context.contentResolver.query(
             uri,
