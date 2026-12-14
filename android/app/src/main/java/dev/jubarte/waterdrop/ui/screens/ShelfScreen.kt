@@ -3,6 +3,11 @@ package dev.jubarte.waterdrop.ui.screens
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.Share
+import dev.jubarte.waterdrop.ui.components.VideoFrames
+import dev.jubarte.waterdrop.ui.components.ShareDialog
 import android.net.Uri
 import android.view.HapticFeedbackConstants
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -167,6 +172,8 @@ fun ShelfScreen(
     var textDraft by remember { mutableStateOf("") }
     var confirmDeleteId by remember { mutableStateOf<String?>(null) }
     var previewFile by remember { mutableStateOf<ShelfFile?>(null) }
+    var shareFile by remember { mutableStateOf<ShelfFile?>(null) }
+    var shareLimit by remember(server.name) { mutableStateOf(1) }
     var showSettings by remember { mutableStateOf(false) }
 
     fun showNotice(message: String, isWarn: Boolean = false) {
@@ -242,6 +249,7 @@ fun ShelfScreen(
                     is ShelfResult.Loaded -> {
                         misses = 0
                         connection = Connection.Connected
+                        shareLimit = result.snapshot.shareLimit
                         files = result.snapshot.files
                         pending = result.snapshot.pending.filter { p -> files.none { it.id == p.id } }
                         if (result.server != server) onRouteChanged(result.server)
@@ -289,13 +297,28 @@ fun ShelfScreen(
 
     val visibleFiles = remember(files, query) {
         val term = query.trim().lowercase()
-        if (term.isEmpty()) files else files.filter { it.name.lowercase().contains(term) }
+        if (term.isEmpty()) files else files.filter { it.name.lowercase().contains(term) || it.linkUrl?.lowercase()?.contains(term) == true }
     }
 
     val hasUpdateBadge = updateState is UpdateState.Available || updateState is UpdateState.ReadyToInstall
 
+    fun openLink(url: String) {
+        runCatching {
+            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE))
+        }.onFailure { showNotice("No app available to open this link", isWarn = true) }
+    }
+
+    shareFile?.let { file ->
+        ShareDialog(file, shareLimit, server.activeUrl, api, onDismiss = { shareFile = null })
+    }
+
     if (showSettings) {
         SettingsSheet(
+            shareLimit = shareLimit,
+            onSaveLimit = { value ->
+                api.saveShareLimit(server.activeUrl, value)
+                shareLimit = value
+            },
             server = server,
             updateState = updateState,
             onScanRepair = onRequestRepairScan,
@@ -309,6 +332,7 @@ fun ShelfScreen(
 
     previewFile?.let { file ->
         PreviewDialog(
+            onOpenLink = ::openLink,
             file = file,
             baseUrl = server.activeUrl,
             api = api,
@@ -360,7 +384,7 @@ fun ShelfScreen(
                         val color = when (connection) {
                             Connection.Connected -> Noir.Ok
                             Connection.Unreachable -> Noir.Danger
-                            else -> Noir.Ice
+                            else -> Noir.Ink
                         }
                         Box(Modifier.size(7.dp).background(color, CircleShape))
                         Text(
@@ -378,7 +402,7 @@ fun ShelfScreen(
                 }
                 IconButton(onClick = { requestRefresh() }, enabled = !refreshing, modifier = Modifier.size(48.dp)) {
                     if (refreshing) {
-                        CircularProgressIndicator(Modifier.size(20.dp), color = Noir.Ice, strokeWidth = 2.dp)
+                        CircularProgressIndicator(Modifier.size(20.dp), color = Noir.Ink, strokeWidth = 2.dp)
                     } else {
                         Icon(Icons.Rounded.Refresh, contentDescription = "Refresh", tint = Noir.Text)
                     }
@@ -434,7 +458,7 @@ fun ShelfScreen(
                         ) {
                             Button(
                                 onClick = { filePicker.launch(arrayOf("*/*")) },
-                                colors = ButtonDefaults.buttonColors(containerColor = Noir.Ice, contentColor = Noir.Bg),
+                                colors = ButtonDefaults.buttonColors(containerColor = Noir.Ink, contentColor = Noir.Bg),
                                 shape = RoundedCornerShape(18.dp),
                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 14.dp),
                                 modifier = Modifier.weight(1.55f).heightIn(min = 56.dp),
@@ -481,7 +505,7 @@ fun ShelfScreen(
                                     minLines = 3,
                                     maxLines = 6,
                                     colors = OutlinedTextFieldDefaults.colors(
-                                        focusedBorderColor = Noir.Ice,
+                                        focusedBorderColor = Noir.Ink,
                                         unfocusedBorderColor = Color.Transparent,
                                         focusedTextColor = Noir.Ink,
                                         unfocusedTextColor = Noir.Text,
@@ -540,7 +564,7 @@ fun ShelfScreen(
                                 checked = createFolder,
                                 onCheckedChange = null,
                                 colors = SwitchDefaults.colors(
-                                    checkedTrackColor = Noir.Ice, uncheckedTrackColor = Noir.PanelElevated,
+                                    checkedTrackColor = Noir.Ink, uncheckedTrackColor = Noir.PanelElevated,
                                     uncheckedBorderColor = Noir.LineStrong, uncheckedThumbColor = Noir.Silver,
                                 ),
                             )
@@ -563,7 +587,7 @@ fun ShelfScreen(
                                 },
                                 singleLine = true,
                                 colors = OutlinedTextFieldDefaults.colors(
-                                    focusedBorderColor = Noir.Ice,
+                                    focusedBorderColor = Noir.Ink,
                                     unfocusedBorderColor = Color.Transparent,
                                     focusedTextColor = Noir.Ink,
                                     unfocusedTextColor = Noir.Text,
@@ -616,7 +640,8 @@ fun ShelfScreen(
                         baseUrl = server.activeUrl,
                         activeDownload = activeDownloadByFileId[file.id],
                         confirmingDelete = confirmDeleteId == file.id,
-                        onPreview = { previewFile = file },
+                        onPreview = { file.linkUrl?.let(::openLink) ?: run { previewFile = file } },
+                        onShare = { shareFile = file },
                         onDownload = {
                             view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                             TransferRepository.startDownload(context, server, file) {
@@ -625,7 +650,7 @@ fun ShelfScreen(
                         },
                         onCopyText = {
                             scope.launch {
-                                runCatching { api.fetchTextPreview(server.activeUrl, file.id) }
+                                runCatching { file.linkUrl ?: api.fetchTextPreview(server.activeUrl, file.id) }
                                     .onSuccess {
                                         copyToClipboard(context, it)
                                         showNotice("Text copied")
@@ -711,6 +736,7 @@ private fun NativeFileCard(
     activeDownload: TransferItem?,
     confirmingDelete: Boolean,
     onPreview: () -> Unit,
+    onShare: () -> Unit,
     onDownload: () -> Unit,
     onCopyText: () -> Unit,
     onRequestDelete: () -> Unit,
@@ -745,7 +771,7 @@ private fun NativeFileCard(
                 modifier = Modifier
                     .weight(1f)
                     .clip(RoundedCornerShape(12.dp))
-                    .clickable(onClickLabel = "Preview", onClick = onPreview)
+                    .clickable(onClickLabel = if (file.linkUrl != null) "Open link" else "Preview", onClick = onPreview)
                     .padding(vertical = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -753,14 +779,17 @@ private fun NativeFileCard(
                 val tint = when {
                     file.isFolder -> Noir.Ok
                     file.isPdf -> Noir.Danger
-                    file.isText || file.isVideo -> Noir.Ice
+                    file.isText || file.isVideo -> Noir.Ink
                     else -> Noir.Silver
                 }
                 Box(
-                    modifier = Modifier.size(46.dp).clip(RoundedCornerShape(14.dp)).background(tint.copy(alpha = 0.12f)),
+                    modifier = Modifier.size(if (file.isVideo) 74.dp else 46.dp, 46.dp)
+                        .clip(RoundedCornerShape(12.dp)).background(tint.copy(alpha = 0.12f)),
                     contentAlignment = Alignment.Center,
                 ) {
-                    if (file.isImage) {
+                    if (file.isVideo) {
+                        VideoFrames(baseUrl, file.id, Modifier.fillMaxSize())
+                    } else if (file.isImage) {
                         AsyncImage(
                             model = WaterDropApi.joinUrl(baseUrl, "api/files/${file.id}/preview"),
                             contentDescription = null,
@@ -775,14 +804,15 @@ private fun NativeFileCard(
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
+                    val display = file.linkUrl?.removePrefix("https://") ?: file.name
                     // Reserve the extension even when the name is too long for one line.
                     val suffix = file.name.substringAfterLast('.', "")
-                        .takeIf { !file.isFolder && it.length in 1..6 }?.let { ".$it" }.orEmpty()
-                    Row(Modifier.clearAndSetSemantics { contentDescription = file.name }) {
+                        .takeIf { file.linkUrl == null && !file.isFolder && it.length in 1..6 }?.let { ".$it" }.orEmpty()
+                    Row(Modifier.clearAndSetSemantics { contentDescription = display }) {
                         Text(
-                            text = file.name.removeSuffix(suffix),
+                            text = display.removeSuffix(suffix),
                             color = Noir.Ink, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, lineHeight = 20.sp,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false),
+                            maxLines = if (file.linkUrl == null) 1 else 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false),
                         )
                         if (suffix.isNotEmpty()) {
                             Text(suffix, color = Noir.Ink, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, lineHeight = 20.sp, maxLines = 1)
@@ -805,7 +835,7 @@ private fun NativeFileCard(
                 onClick = onDownload, enabled = !dlActive, modifier = Modifier.size(48.dp),
             ) {
                 Box(
-                    modifier = Modifier.size(40.dp).background(if (dlDone) Noir.OkSoft else Noir.IceSoft, CircleShape),
+                    modifier = Modifier.size(40.dp).background(if (dlDone) Noir.OkSoft else Noir.Line, CircleShape),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
@@ -819,7 +849,7 @@ private fun NativeFileCard(
                             dlActive -> "Downloading ${file.name}"
                             else -> "Download ${file.name}"
                         },
-                        tint = if (dlDone) Noir.Ok else Noir.Ice,
+                        tint = if (dlDone) Noir.Ok else Noir.Ink,
                         modifier = Modifier.size(22.dp),
                     )
                 }
@@ -829,9 +859,16 @@ private fun NativeFileCard(
                     Icon(Icons.Rounded.MoreVert, contentDescription = "More options for ${file.name}", tint = Noir.Silver)
                 }
                 DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }, containerColor = Noir.PanelElevated) {
+                    if (!file.isFolder) {
+                        DropdownMenuItem(
+                            text = { Text("Share external link") },
+                            leadingIcon = { Icon(Icons.Rounded.Share, null) },
+                            onClick = { menuOpen = false; onShare() },
+                        )
+                    }
                     if (file.isText) {
                         DropdownMenuItem(
-                            text = { Text("Copy text") },
+                            text = { Text(if (file.linkUrl != null) "Copy link" else "Copy text") },
                             leadingIcon = { Icon(Icons.Rounded.ContentCopy, null) },
                             onClick = { menuOpen = false; onCopyText() },
                         )
@@ -863,6 +900,7 @@ private fun NativeFileCard(
 private fun fileIconFor(file: ShelfFile): ImageVector = when {
     file.isFolder -> Icons.Rounded.Folder
     file.isImage -> Icons.Rounded.Image
+    file.linkUrl != null -> Icons.Rounded.Link
     file.isVideo -> Icons.Rounded.Movie
     file.isAudio -> Icons.Rounded.AudioFile
     file.isPdf -> Icons.Rounded.PictureAsPdf

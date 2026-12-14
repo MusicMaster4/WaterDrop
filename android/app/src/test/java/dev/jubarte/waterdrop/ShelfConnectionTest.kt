@@ -24,6 +24,45 @@ class ShelfConnectionTest {
     private fun unavailable() = MockResponse().setResponseCode(503)
 
     @Test
+    fun linksUseWebDestinationsAndShareSettingsComeFromPc() = runBlocking {
+        MockWebServer().use { pc ->
+            pc.enqueue(MockResponse().setBody("""{
+                "settings":{"shareLimit":4},
+                "files":[
+                    {"id":"a","linkUrl":"https://example.com/test?x=1#id"},
+                    {"id":"b","linkUrl":"file:///tmp/not-a-link"},
+                    {"id":"c","linkUrl":"https://user@example.com/"}
+                ]
+            }"""))
+            val result = api.refreshShelf(pc.paired()) as ShelfResult.Loaded
+            assertEquals(4, result.snapshot.shareLimit)
+            assertEquals("https://example.com/test?x=1#id", result.snapshot.files[0].linkUrl)
+            assertEquals(null, result.snapshot.files[1].linkUrl)
+            assertEquals(null, result.snapshot.files[2].linkUrl)
+        }
+    }
+
+    @Test
+    fun shareAndRevokeAreExplicitPrivateActions() = runBlocking {
+        MockWebServer().use { pc ->
+            val base = pc.paired().activeUrl
+            val url = "https://test.trycloudflare.com/#sample"
+            pc.enqueue(MockResponse().setBody("""{"limit":2}"""))
+            pc.enqueue(MockResponse().setResponseCode(201).setBody("""{"url":"$url"}"""))
+            pc.enqueue(MockResponse().setBody("""{"ok":true}"""))
+            api.saveShareLimit(base, 2)
+            assertEquals(url, api.createLink(base, "a"))
+            api.revokeLinks(base, "a")
+            assertEquals("PATCH", pc.takeRequest().method)
+            val create = pc.takeRequest()
+            assertEquals("POST", create.method)
+            assertEquals("/drop/api/shares/a", create.path)
+            assertEquals("1", create.getHeader("X-WaterDrop-Share"))
+            assertEquals("DELETE", pc.takeRequest().method)
+        }
+    }
+
+    @Test
     fun workingRouteOnlyNeedsOneRequest() = runBlocking {
         MockWebServer().use { pc ->
             pc.enqueue(files())

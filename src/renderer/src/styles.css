@@ -1079,6 +1079,7 @@ body::before {
   object-position: center center;
 }
 .file-preview-video {
+  position: absolute;
   pointer-events: none;
 }
 .file-preview-pdf {
@@ -2184,3 +2185,22 @@ body::before {
   background: #101014;
   color: var(--text);
 }
+
+.visit-limit { width: 76px; }
+.share-dialog {
+  padding: 0;
+  width: min(410px, 92vw);
+  color: var(--text);
+  background: var(--panel-solid);
+  border: 1px solid var(--line-strong);
+  border-radius: 16px;
+  box-shadow: 0 24px 80px #000a;
+}
+.share-dialog::backdrop { background: #000b; }
+.share-dialog .preview-head { padding: 18px; }
+.share-dialog .file-name { font-weight: 400; color: var(--silver); margin-top: 5px; }
+.share-options { padding: 18px; display: grid; gap: 12px; grid-template-columns: minmax(0, 1fr); }
+.share-options p { margin: 0; color: var(--silver); }
+.share-options .small { text-align: center; color: var(--silver); }
+.share-options .btn { white-space: normal; }
+.share-url { color: var(--text); background: var(--bg); border: 1px solid var(--line); padding: 10px; border-radius: 8px; }

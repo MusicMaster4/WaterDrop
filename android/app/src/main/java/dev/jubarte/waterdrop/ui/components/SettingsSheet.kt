@@ -51,6 +51,8 @@ import dev.jubarte.waterdrop.updater.AppUpdater
 @Composable
 fun SettingsSheet(
     server: PairedServer,
+    shareLimit: Int,
+    onSaveLimit: suspend (Int) -> Unit,
     updateState: UpdateState,
     onScanRepair: () -> Unit,
     onUnpair: () -> Unit,
@@ -80,6 +82,8 @@ fun SettingsSheet(
                 fontSize = 20.sp,
                 fontWeight = FontWeight.Bold,
             )
+
+            ShareLimitSetting(shareLimit, onSaveLimit)
 
             // Paired PC section
             Column(

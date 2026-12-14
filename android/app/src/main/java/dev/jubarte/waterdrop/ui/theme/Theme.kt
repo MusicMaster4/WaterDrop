@@ -14,13 +14,13 @@ import kotlin.math.ceil
 /**
  * WaterDrop "Chapa Noir" design tokens — pixel-matched to the Electron desktop
  * renderer (`#08080a` obsidian canvas, `#f7f8fa` warm ivory ink, `#8fb89a` sage ok,
- * `#cf7a6b` terracotta danger, `#a9d4f2` glacial download accent).
+ * `#cf7a6b` terracotta danger, `#aeb2b8` silver accents).
  */
 object Noir {
     val Bg = Color(0xFF08080A)
     val BgSoft = Color(0xFF0D0D10)
     val Panel = Color(0xFF101013)
-    val PanelSolid = Color(0xFF141418)
+    val PanelSolid = Color(0xFF121215)
     val PanelElevated = Color(0xFF19191F)
     val Line = Color(0x1AF7F8FA)
     val LineStrong = Color(0x3DF7F8FA)
@@ -33,15 +33,19 @@ object Noir {
     val OkSoft = Color(0x288FB89A)
     val Danger = Color(0xFFCF7A6B)
     val DangerSoft = Color(0x26CF7A6B)
-    val Ice = Color(0xFFA9D4F2)
-    val IceBright = Color(0xFFE8F5FF)
-    val IceSoft = Color(0x24A9D4F2)
 }
 
 private val WaterDropColorScheme = darkColorScheme(
     primary = Noir.Ink,
     onPrimary = Noir.Bg,
-    secondary = Noir.Ice,
+    secondary = Noir.Silver,
+    surfaceTint = Noir.Ink,
+    surfaceContainer = Noir.PanelSolid,
+    surfaceContainerHigh = Noir.PanelElevated,
+    primaryContainer = Noir.PanelElevated,
+    onPrimaryContainer = Noir.Ink,
+    secondaryContainer = Noir.PanelElevated,
+    onSecondaryContainer = Noir.Ink,
     onSecondary = Noir.Bg,
     tertiary = Noir.Ok,
     onTertiary = Noir.Bg,

@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="same-origin">
+<title>WaterDrop</title>
+<style nonce="NONCE">
+  * { box-sizing:border-box }
+  body { margin:0; font:16px "Segoe UI",system-ui,sans-serif; background:#08080a; color:#f7f8fa; color-scheme:dark }
+  main { min-height:100svh; display:grid; place-items:center; padding:32px 20px; background:radial-gradient(ellipse 55% 60% at 50% 40%,#222228,transparent) }
+  article { width:min(100%,470px); min-width:0; border:1px solid #ffffff24; border-radius:32px; text-align:center; background:linear-gradient(160deg,#1d1d22,#0d0d10 66%); box-shadow:0 40px 110px #0009,inset 0 1px #ffffff18; padding:36px clamp(22px,6vw,46px) 30px; overflow:hidden }
+  strong { font-size:21px; letter-spacing:-.9px; font-weight:850 }
+  .water { display:block; width:140%; margin:12px -20% 10px; overflow:visible }
+  .drop { animation:land .85s cubic-bezier(.18,.8,.27,1) both }
+  .wake { animation:spread 1.15s ease-out both; transform-origin:50% 80% }
+  @keyframes land { from { transform:translateY(-28px); opacity:0 } }
+  @keyframes spread { from { transform:scale(.38); opacity:0 } }
+  h1 { margin:0; font:750 clamp(23px,5vw,32px)/1.15 "Segoe UI",system-ui,sans-serif; letter-spacing:-.04em; overflow-wrap:anywhere; text-wrap:balance }
+  #size { color:#aeb2b8; margin:12px 0 0; font:14px ui-monospace,Consolas,monospace }
+  form { margin-top:32px }
+  button { width:100%; display:flex; gap:10px; align-items:center; justify-content:center; font:700 17px "Segoe UI",system-ui,sans-serif; color:#08080a; background:#f7f8fa; border:0; border-radius:15px; padding:17px; cursor:pointer; transition:transform .2s }
+  button:hover:enabled { transform:translateY(-2px) }
+  button:focus-visible { outline:3px solid #8fb89a; outline-offset:5px }
+  button:disabled { background:#8fb89a; cursor:default }
+  #note { margin:20px auto 0; max-width:32ch; color:#aeb2b8; font-size:14px; line-height:1.5; text-wrap:balance }
+  [hidden] { display:none }
+  @media(prefers-reduced-motion:reduce) { .wake,.drop { animation:none } button { transition:none } }
+</style>
+</head>
+<body>
+<main>
+<article aria-live="polite">
+  <strong>WaterDrop</strong>
+  <svg class="water" viewBox="0 0 480 206" fill="none" aria-hidden="true">
+    <defs>
+      <linearGradient id="silver" x1="0" x2=".8" y2="1">
+        <stop stop-color="#fff"/><stop offset=".25" stop-color="#aeb2b8"/><stop offset=".48" stop-color="#37373f"/>
+        <stop offset=".65" stop-color="#08080a"/><stop offset=".87" stop-color="#48484e"/><stop offset="1" stop-color="#f7f8fa"/>
+      </linearGradient>
+      <radialGradient id="light" cx=".68" cy=".13" r=".92">
+        <stop stop-color="#fff"/><stop offset=".46" stop-color="#fff" stop-opacity="0"/><stop offset=".85" stop-color="#fff" stop-opacity="0"/><stop offset="1" stop-color="#fff" stop-opacity=".8"/>
+      </radialGradient>
+      <linearGradient id="edge" x2="0" y2="1">
+        <stop stop-color="#fff" stop-opacity="0"/><stop offset=".48" stop-color="#aeb2b8"/><stop offset=".87" stop-color="#fff" stop-opacity=".12"/><stop offset="1" stop-color="#f7f8fa"/>
+      </linearGradient>
+      <path id="form" d="M240 19C234 43 198 72 198 99a42 42 0 0 0 84 0c0-27-36-56-42-80Z"/>
+    </defs>
+    <g class="wake" stroke="url(#edge)">
+      <ellipse cx="240" cy="161" rx="244" ry="43" opacity=".12"/>
+      <ellipse cx="240" cy="161" rx="182" ry="31" opacity=".25"/>
+      <ellipse cx="240" cy="161" rx="125" ry="21" opacity=".44"/>
+      <ellipse cx="240" cy="161" rx="77" ry="13" opacity=".68"/>
+      <ellipse cx="240" cy="161" rx="38" ry="6"/>
+    </g>
+    <g class="drop">
+      <use href="#form" fill="url(#silver)" stroke="url(#edge)"/>
+      <use href="#form" fill="url(#light)"/>
+      <path d="M235 48Q197 94 212 112Q207 96 235 48" fill="#fff" opacity=".84"/>
+      <path d="M238 134Q270 134 275 103Q261 129 238 134" fill="#fff"/>
+    </g>
+  </svg>
+  <h1 dir="auto">Abrindo arquivo…</h1>
+  <p id="size" hidden></p>
+  <form hidden method="post" action="/download">
+    <input type="hidden" name="ticket">
+    <button>
+      <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg>
+      Baixar arquivo
+    </button>
+  </form>
+  <p id="note"></p>
+  <noscript>Ative o JavaScript para abrir o arquivo.</noscript>
+</article>
+</main>
+<script nonce="NONCE">
+  const key = location.hash.slice(1);
+  history.replaceState(null, "", "/");
+  const form = document.querySelector("form");
+  const title = document.querySelector("h1");
+  const size = document.querySelector("#size");
+  const note = document.querySelector("#note");
+  function expired() {
+    form.hidden = size.hidden = true;
+    title.textContent = "Link indisponível";
+    note.textContent = "O link expirou ou já foi usado. Peça um novo link a quem enviou o arquivo.";
+  }
+  async function claim() {
+    if (!/^[\w-]{43}$/.test(key)) return expired();
+    const res = await fetch("/claim", { method:"POST", body:key, credentials:"omit", redirect:"error" });
+    if (!res.ok) return expired();
+    const data = await res.json();
+    title.textContent = data.name;
+    const i = Math.min(4, Math.floor(Math.log(Math.max(1, data.size)) / Math.log(1024)));
+    size.textContent = (data.size / 1024**i).toLocaleString("pt-BR", { maximumFractionDigits:2 }) + " " + ["B","KB","MB","GB","TB"][i];
+    form.elements.ticket.value = data.ticket;
+    form.hidden = size.hidden = false;
+    const time = new Date(data.until).toLocaleTimeString("pt-BR", { hour:"2-digit", minute:"2-digit" });
+    note.textContent = "Baixe uma vez até " + time + ". Mantenha esta página aberta sem recarregar.";
+    const timer = setTimeout(expired, Math.max(0, data.until - Date.now()));
+    form.onsubmit = () => {
+      clearTimeout(timer);
+      form.querySelector("button").disabled = true;
+      form.querySelector("button").textContent = "Download solicitado";
+      note.textContent = "Se a transferência falhar, peça um novo link.";
+    };
+  }
+  if (document.prerendering) document.addEventListener("prerenderingchange", () => claim().catch(expired));
+  else claim().catch(expired);
+</script>
+</body>
+</html>

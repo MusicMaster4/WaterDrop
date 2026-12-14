@@ -11,6 +11,8 @@ const path = require("path");
 const fs = require("fs");
 const { createDropServer } = require("../server/dropServer");
 const tailscale = require("./tailscale");
+const { webLink } = require("../server/content");
+const { renderFrames } = require("./videoFrames");
 const { createServeSupervisor } = require("./serveSupervisor");
 const { initUpdater } = require("./updater");
 
@@ -117,6 +119,7 @@ async function startServer() {
     dataDir,
     defaultDownloadDir: app.getPath("downloads"),
     rendererDir: rendererDir(),
+    renderFrames,
   });
   return dropServer;
 }
@@ -217,6 +220,8 @@ async function createWindow() {
 
   const devUrl = process.env.WATERDROP_RENDERER_URL;
   const targetUrl = devUrl ? `${devUrl}/?desktop=1` : `${dropServer.localUrl}?desktop=1`;
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  mainWindow.webContents.on("will-navigate", event => event.preventDefault());
   await mainWindow.loadURL(targetUrl);
 
   if (process.env.WATERDROP_OPEN_DEVTOOLS === "1") {
@@ -416,7 +421,8 @@ function wireIpc() {
   });
 
   ipcMain.handle("waterdrop:open-external", async (_event, url) => {
-    if (!/^https?:\/\//.test(String(url))) return { ok: false, message: "Invalid URL" };
+    url = webLink(url);
+    if (!url) return { ok: false, message: "Invalid URL" };
     await shell.openExternal(url);
     return { ok: true };
   });

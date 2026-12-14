@@ -145,7 +145,7 @@ fun TransferDock(
                     if (totalSpeed > 0.0) {
                         Text(
                             text = "${formatBytes(totalSpeed.toLong())}/s",
-                            color = Noir.Ice,
+                            color = Noir.Ink,
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.Bold,
                             fontSize = 11.sp,
@@ -374,7 +374,7 @@ private fun TransferCard(
                                 Icon(
                                     imageVector = Icons.Rounded.Bolt,
                                     contentDescription = null,
-                                    tint = if (isDownload) Noir.Ice else Noir.Ink,
+                                    tint = Noir.Ink,
                                     modifier = Modifier.size(10.dp),
                                 )
                                 Text(
@@ -428,19 +428,18 @@ private fun DirectionBadge(kind: TransferKind, status: TransferStatus) {
     val bg = when {
         isDone -> Noir.OkSoft
         isError -> Noir.DangerSoft
-        isDownload -> Noir.IceSoft
+        isDownload -> Noir.Line
         else -> Color(0x14F7F8FA)
     }
     val border = when {
         isDone -> Color(0x668FB89A)
         isError -> Color(0x5ECF7A6B)
-        isDownload -> Color(0x44A9D4F2)
+        isDownload -> Noir.LineStrong
         else -> Color(0x28F7F8FA)
     }
     val tint = when {
         isDone -> Noir.Ok
         isError -> Noir.Danger
-        isDownload -> Noir.Ice
         else -> Noir.Ink
     }
 
@@ -506,7 +505,7 @@ fun LuminousProgressTrack(
     val fillBrush = when {
         isDone -> Brush.horizontalGradient(listOf(Noir.Ok, Noir.Ok))
         isError -> Brush.horizontalGradient(listOf(Noir.Danger, Noir.Danger))
-        isDownload -> Brush.horizontalGradient(listOf(Color(0xFF7FB8DF), Noir.IceBright))
+        isDownload -> Brush.horizontalGradient(listOf(Noir.Silver, Noir.Ink))
         else -> Brush.horizontalGradient(listOf(Color(0xB8F7F8FA), Color.White))
     }
 

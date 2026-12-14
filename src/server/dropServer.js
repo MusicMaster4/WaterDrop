@@ -15,6 +15,9 @@ const { promisify } = require("util");
 const zlib = require("zlib");
 const pkg = require("../../package.json");
 const tailscale = require("../main/tailscale");
+const { createShares, validLimit } = require("./shares");
+const { detectLink, videoFile, webLink } = require("./content");
+const { frameCache } = require("./frames");
 
 const streamPipeline = promisify(pipeline);
 const fsp = fs.promises;
@@ -77,6 +80,7 @@ class FileStore extends EventEmitter {
     this.settings = {
       downloadDir: defaultDownloadDir,
       retentionDays: 7,
+      shareLimit: 1,
       startOnLogin: false,
       startMinimized: true,
       minimizeToTray: true,
@@ -91,6 +95,10 @@ class FileStore extends EventEmitter {
     await this.cleanupTemporaryUploads();
     await this.load();
     await this.cleanupExpired();
+    // Backfill small legacy text entries without reading large payloads.
+    for (const file of this.files) {
+      if (file.storedName && !file.linkUrl) await detectLink(file, this.pathFor(file));
+    }
   }
 
   async load() {
@@ -303,6 +311,7 @@ class FileStore extends EventEmitter {
       downloads: 0,
       lastDownloadedAt: null,
     };
+    await detectLink(entry, finalPath);
     if (Number.isInteger(crc32)) entry.crc32 = crc32 >>> 0;
     if (folder) entry.folderId = folder.id;
     this.files.push(entry);
@@ -838,9 +847,11 @@ class FileStore extends EventEmitter {
   }
 }
 
-async function createDropServer({ dataDir, defaultDownloadDir, rendererDir, port = DEFAULT_PORT }) {
+async function createDropServer({ dataDir, defaultDownloadDir, rendererDir, port = DEFAULT_PORT, renderFrames, connectTunnel }) {
   const store = new FileStore({ dataDir, defaultDownloadDir });
   await store.init();
+  store.frames = frameCache(renderFrames);
+  store.shares = createShares(store, connectTunnel);
   const eventClients = new Set();
 
   let actualPort;
@@ -940,6 +951,7 @@ async function createDropServer({ dataDir, defaultDownloadDir, rendererDir, port
     getHttpsPorts: () => [...actualHttpsPorts],
     async close() {
       isClosing = true;
+      store.shares.close();
       clearInterval(cleanupTimer);
       for (const client of eventClients) client.end();
       await store.abortAllUploadSessions("shutdown");
@@ -969,6 +981,21 @@ async function handleRequest({ req, res, store, rendererDir, getPort, getHttpsPo
     return;
   }
 
+  // The shelf is private even when a browser on this PC visits a public link.
+  // Only allow browser requests from the shelf or our direct transfer origins.
+  const origin = req.headers.origin;
+  const host = (req.headers.host || "").split(":")[0].toLowerCase();
+  const tailscaleHost = /^[a-z0-9-]+\.[a-z0-9-]+\.ts\.net$/.test(host);
+  const shareTarget = req.url === "/share-target" || req.url === BASE_PATH + "/share-target";
+  const sameHost = origin === "http://" + req.headers.host || origin === "https://" + req.headers.host;
+  const sameDevice = tailscaleHost && origin && /^https:\/\/[a-z0-9.-]+(:\d+)?$/i.test(origin)
+    && origin.split("/")[2].split(":")[0] === host;
+  const devOrigin = origin === process.env.WATERDROP_RENDERER_URL;
+  if ((!isAllowedRemote(host) && !tailscaleHost && host !== os.hostname().toLowerCase()) ||
+      (origin && !shareTarget && !sameHost && !sameDevice && !devOrigin)) {
+    sendJson(res, 403, { error: "Untrusted origin" });
+    return;
+  }
   if (req.method === "OPTIONS") {
     res.writeHead(204, corsHeaders());
     res.end();
@@ -1072,6 +1099,41 @@ async function handleApi({ req, res, url, relative, store, getPort, getHttpsPort
     return;
   }
 
+  const share = relative.match(/^\/api\/shares\/([a-f0-9-]+|limit)$/);
+  if (share) {
+    // Require an explicit same-origin action or the native Android client.
+    // A plain cross-site form cannot set this header.
+    if (req.headers["x-waterdrop-share"] !== "1" ||
+        (req.headers.origin && req.headers.origin !== "http://" + req.headers.host &&
+         req.headers.origin !== "https://" + req.headers.host &&
+         req.headers.origin !== process.env.WATERDROP_RENDERER_URL)) {
+      return sendJson(res, 403, { error: "Private action required" });
+    }
+    const id = share[1];
+    if (id === "limit" && req.method === "PATCH") {
+      const { limit } = await readRequestJson(req);
+      if (!validLimit(limit)) return sendJson(res, 400, { error: "Choose 1–100 accesses" });
+      store.settings.shareLimit = limit;
+      await store.saveSettings();
+      store.notifyFilesChanged("share-settings");
+      return sendJson(res, 200, { limit });
+    }
+    const file = store.get(id);
+    if (!file || file.kind === "folder") return sendJson(res, 404, { error: "File unavailable" });
+    if (req.method === "DELETE") {
+      store.shares.revoke(id);
+      return sendJson(res, 200, { ok: true });
+    }
+    if (req.method === "POST") {
+      try {
+        return sendJson(res, 201, await store.shares.create(id));
+      } catch {
+        return sendJson(res, 503, { error: "Could not start the secure tunnel. Check the PC connection and try again." });
+      }
+    }
+    return sendJson(res, 405, { error: "Method not allowed" });
+  }
+
   if (req.method === "GET" && relative === "/api/files") {
     await store.cleanupExpired();
     sendJson(res, 200, {
@@ -1137,10 +1199,19 @@ async function handleApi({ req, res, url, relative, store, getPort, getHttpsPort
     }
   }
 
-  const fileMatch = relative.match(/^\/api\/files\/([a-f0-9-]+)(?:\/(download|preview|chunk))?$/);
+  const fileMatch = relative.match(/^\/api\/files\/([a-f0-9-]+)(?:\/(download|preview|chunk|frames))?$/);
   if (fileMatch) {
     const id = fileMatch[1];
     const action = fileMatch[2];
+    if (req.method === "GET" && action === "frames") {
+      const file = store.get(id);
+      if (!file || !file.storedName || !videoFile(file)) return sendJson(res, 404, { error: "Video unavailable" });
+      const current = () => store.get(id) === file;
+      const frames = await store.frames(file, 'http://127.0.0.1:' + getPort() + BASE_PATH + '/', current);
+      if (!frames || !current()) return sendJson(res, 404, { error: "Preview unavailable" });
+      res.writeHead(200, { ...corsHeaders(), "Cache-Control": "private, max-age=3600", "Content-Type": "image/jpeg" });
+      return res.end(frames);
+    }
     if ((req.method === "GET" || req.method === "HEAD") && action === "download") {
       await handleDownload(req, res, store, id);
       return;
@@ -1699,6 +1770,7 @@ async function sendStoredFile({ req, res, store, id, disposition, cacheControl, 
     "Cache-Control": cacheControl,
     "Content-Disposition": `${disposition}; filename="${asciiFileName(file.name)}"; filename*=UTF-8''${encodedName}`,
     "Content-Type": file.mimeType || "application/octet-stream",
+    "Content-Security-Policy": "sandbox; default-src 'none'",
     "ETag": `"sha256-${file.sha256}"`,
     "Last-Modified": new Date(file.createdAt).toUTCString(),
     "X-Content-Type-Options": "nosniff",
@@ -2337,7 +2409,7 @@ function isAllowedRemote(remoteAddress) {
   const ip = normalizeAddress(remoteAddress);
   if (!ip) return false;
   if (ip === "127.0.0.1" || ip === "::1" || ip === "localhost") return true;
-  if (ip.startsWith("127.")) return true;
+  if (ip.startsWith("127.") && require("node:net").isIPv4(ip)) return true;
   if (isTailscaleIpv4(ip)) return true;
   if (ip.toLowerCase().startsWith("fd7a:115c:a1e0:")) return true;
   return false;
@@ -2350,6 +2422,7 @@ function normalizeAddress(remoteAddress) {
 }
 
 function isTailscaleIpv4(ip) {
+  if (!require("node:net").isIPv4(ip)) return false;
   const parts = ip.split(".").map(Number);
   return parts.length === 4 && parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127;
 }
@@ -2378,14 +2451,7 @@ function toPublicFile(file, store = null) {
     };
   }
   return {
-    id: file.id,
-    kind: "file",
-    name: file.name,
-    mimeType: file.mimeType,
-    size: file.size,
-    sha256: file.sha256,
-    createdAt: file.createdAt,
-    expiresAt: file.expiresAt,
+    ...toPublicFolderChild(file),
     expiresInMs: Math.max(0, file.expiresAt - Date.now()),
     downloads: file.downloads || 0,
     lastDownloadedAt: file.lastDownloadedAt || null,
@@ -2393,11 +2459,16 @@ function toPublicFile(file, store = null) {
 }
 
 function toPublicFolderChild(file) {
+  const linkUrl = webLink(file.linkUrl);
+  const mimeType = videoFile(file) && !file.mimeType?.startsWith("video/")
+    ? mime.lookup(file.name) || "video/mp4"
+    : file.mimeType;
   return {
     id: file.id,
     kind: "file",
     name: file.name,
-    mimeType: file.mimeType,
+    mimeType,
+    ...(linkUrl ? { linkUrl } : {}),
     size: file.size,
     sha256: file.sha256,
     createdAt: file.createdAt,
@@ -2418,7 +2489,7 @@ function sendJson(res, status, payload) {
 
 function corsHeaders() {
   return {
-    "Access-Control-Allow-Headers": "Content-Type, Range, X-WaterDrop-File-Name, X-WaterDrop-Mime-Type, X-WaterDrop-Upload-Id, X-WaterDrop-Folder-Id, X-WaterDrop-Chunk-Offset, X-WaterDrop-Total-Size, X-WaterDrop-No-Count, X-WaterDrop-Chunk-Encoding, X-WaterDrop-Chunk-Length",
+    "Access-Control-Allow-Headers": "X-WaterDrop-Share, Content-Type, Range, X-WaterDrop-File-Name, X-WaterDrop-Mime-Type, X-WaterDrop-Upload-Id, X-WaterDrop-Folder-Id, X-WaterDrop-Chunk-Offset, X-WaterDrop-Total-Size, X-WaterDrop-No-Count, X-WaterDrop-Chunk-Encoding, X-WaterDrop-Chunk-Length",
     "Access-Control-Allow-Methods": "GET, HEAD, POST, PATCH, DELETE, OPTIONS",
     "Access-Control-Allow-Origin": "*",
     // Cache preflights so cross-origin chunk/range transfers to the direct HTTPS

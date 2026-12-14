@@ -247,7 +247,7 @@ private fun ScannerOverlay(modifier: Modifier = Modifier) {
         val scanY = top + (boxSize * 0.08f) + (boxSize * 0.84f * lineProgress)
         drawLine(
             brush = Brush.horizontalGradient(
-                colors = listOf(Color.Transparent, Noir.Ice, Noir.Ink, Noir.Ice, Color.Transparent),
+                colors = listOf(Color.Transparent, Noir.Ink, Noir.Ink, Noir.Ink, Color.Transparent),
                 startX = left,
                 endX = right,
             ),

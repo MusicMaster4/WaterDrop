@@ -28,6 +28,7 @@ import {
   RefreshCw,
   Search,
   Send,
+  Share2,
   Server,
   Settings2,
   Shield,
@@ -40,6 +41,8 @@ import {
   Zap,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ShareDialog } from "./ShareDialog";
+import { VideoFrames } from "./VideoFrames";
 import logoUrl from "./logo.png";
 import {
   PAGE_UPLOAD_LOCK_MS,
@@ -83,7 +86,16 @@ const MAX_CONCURRENT_UPLOADS = 3;
 // large files NEVER freeze at 1% waiting on a full disk copy into IndexedDB.
 const INDEXEDDB_MIRROR_MAX_BYTES = 25 * 1024 * 1024;
 
+function shareRequest(url, method, limit) {
+  return request(url, {
+    method, headers: { "X-WaterDrop-Share": "1" },
+    body: limit == null ? undefined : JSON.stringify({ limit }),
+  });
+}
+
 const apiDefault = {
+  share: (id, method, limit) => shareRequest("api/shares/" + id, method, limit),
+  framesUrl: id => `api/files/${id}/frames`,
   getInfo: () => request("api/info"),
   getFiles: () => request("api/files"),
   eventsUrl: "api/events",
@@ -104,6 +116,8 @@ function buildApi(baseUrl = "") {
   const prefix = baseUrl || "";
   const join = (path) => new URL(path, prefix || window.location.href).toString();
   return {
+    share: (id, method, limit) => shareRequest(join("api/shares/" + id), method, limit),
+    framesUrl: id => join(`api/files/${id}/frames`),
     getInfo: () => request(join("api/info")),
     getFiles: () => request(join("api/files")),
     eventsUrl: join("api/events"),
@@ -161,6 +175,7 @@ export default function App() {
   const [notice, setNotice] = useState(null);
   const [confirmDelete, setConfirmDelete] = useState(null);
   const [confirmClear, setConfirmClear] = useState(false);
+  const [shareFile, setShareFile] = useState(null);
   const [previewFile, setPreviewFile] = useState(null);
   const [update, setUpdate] = useState(null);
   const [showOnboarding, setShowOnboarding] = useState(false);
@@ -710,7 +725,7 @@ export default function App() {
   const visibleFiles = useMemo(() => {
     const term = query.trim().toLowerCase();
     const matched = term
-      ? files.filter((file) => String(file.name || "").toLowerCase().includes(term))
+      ? files.filter((file) => [file.name, file.linkUrl].some(value => value?.toLowerCase().includes(term)))
       : files;
     if (sortBy === "name") {
       return [...matched].sort((a, b) =>
@@ -757,8 +772,10 @@ export default function App() {
         await navigator.clipboard.writeText(text);
       }
       notify(label, "ok");
+      return true;
     } catch {
       notify("Copy failed", "warn");
+      return false;
     }
   }
 
@@ -1445,6 +1462,7 @@ export default function App() {
   }
 
   async function copyFileText(file) {
+    if (file.linkUrl) return copyText(file.linkUrl, "Link copied");
     if (!isTextFile(file)) return;
     try {
       const response = await fetch(api.previewUrl(file.id), { cache: "no-store" });
@@ -1563,6 +1581,31 @@ export default function App() {
                   <option value={14}>14 days</option>
                   <option value={30}>30 days</option>
                 </select>
+              </label>
+              <label className="toggle-row">
+                <span>
+                  <span className="toggle-title">External link visits</span>
+                  <span className="toggle-sub mono small muted">Applies to new links.</span>
+                </span>
+                <input type="number" min="1" max="100" className="settings-select visit-limit mono"
+                  key={settings.shareLimit} defaultValue={settings.shareLimit || 1}
+                  onKeyDown={e => { if (e.key === "Enter") e.currentTarget.blur(); }}
+                  onBlur={async e => {
+                    const input = e.currentTarget;
+                    const value = input.valueAsNumber;
+                    if (!Number.isInteger(value) || value < 1 || value > 100) {
+                      input.value = settings.shareLimit || 1;
+                      return notify("Choose 1–100 visits", "warn");
+                    }
+                    try {
+                      await api.share("limit", "PATCH", value);
+                      setSettings(old => ({ ...old, shareLimit: value }));
+                      notify("Visit limit saved", "ok");
+                    } catch (err) {
+                      input.value = settings.shareLimit || 1;
+                      notify(err.message, "warn");
+                    }
+                  }} />
               </label>
               <div className="update-row">
                 <span className="mono small muted">
@@ -1783,12 +1826,12 @@ export default function App() {
                   isDesktop={isDesktop}
                   key={file.id}
                   onCopyHash={() => copyText(file.sha256, "Hash copied")}
-                  onCopyLink={() => copyFileLink(file)}
+                  onCopyLink={() => isFolderEntry(file) ? copyFileLink(file) : setShareFile(file)}
                   onCopyText={() => copyFileText(file)}
                   onDelete={() => deleteFile(file)}
                   onDownload={() => downloadFile(file)}
                   onNativeDownloadStart={() => trackNativeDownloadLaunch(file)}
-                  onPreview={() => setPreviewFile(file)}
+                  onPreview={() => file.linkUrl ? openExternal(file.linkUrl) : setPreviewFile(file)}
                   onRename={() => renameEntry(file)}
                   onRequestDelete={() => setConfirmDelete(file.id)}
                   onCancelDelete={() => setConfirmDelete(null)}
@@ -1801,6 +1844,8 @@ export default function App() {
         </main>
       </div>
 
+      {shareFile && <ShareDialog file={shareFile} api={api} limit={settings.shareLimit || 1}
+        onCopy={copyText} onPrivate={() => copyFileLink(shareFile)} onClose={() => setShareFile(null)} />}
       {!showOnboarding && hasTransfers && (
         <TransferDock
           collapsed={dockCollapsed}
@@ -1833,6 +1878,7 @@ export default function App() {
 }
 
 function openExternal(url) {
+  if (!/^https?:\/\//i.test(url)) return;
   if (window.waterdrop?.openExternal) {
     window.waterdrop.openExternal(url);
   } else {
@@ -2473,7 +2519,7 @@ function FileCard({
       (activeDownload.status === "browser" ||
         (activeDownload.status === "downloading" && Number(activeDownload.loadedBytes || 0) <= 0 && dlPct <= 0))
   );
-  const title = isFolder ? "Open folder." : isDesktop ? "Click to preview. Drag to copy." : "Click to preview.";
+  const title = file.linkUrl ? "Open " + file.linkUrl : isFolder ? "Open folder." : isDesktop ? "Click to preview. Drag to copy." : "Click to preview.";
   function onCardKeyDown(event) {
     if (event.key !== "Enter" && event.key !== " ") return;
     event.preventDefault();
@@ -2482,7 +2528,7 @@ function FileCard({
 
   return (
     <article
-      aria-label={`Preview ${file.name}`}
+      aria-label={file.linkUrl ? title : `Preview ${file.name}`}
       className={`file ${isFolder ? "file-folder" : ""} ${dlActive ? "is-downloading" : ""} ${dlDone ? "is-download-done" : ""}`}
       draggable={isDesktop && !isFolder}
       onClick={onPreview}
@@ -2497,25 +2543,13 @@ function FileCard({
             <Folder size={34} strokeWidth={1.35} />
             <span className="file-badge mono">ZIP</span>
           </>
+        ) : file.linkUrl ? (
+          <ExternalLink size={27} />
         ) : isImage ? (
           <img className="file-preview-img" src={api.previewUrl(file.id)} alt="" loading="lazy" draggable={false} />
         ) : isVideo ? (
           <>
-            <video
-              className="file-preview-video"
-              src={`${api.previewUrl(file.id)}#t=0.1`}
-              preload="metadata"
-              muted
-              playsInline
-              draggable={false}
-              aria-label={`Preview of ${file.name}`}
-              onLoadedMetadata={(event) => {
-                const video = event.currentTarget;
-                if (Number.isFinite(video.duration) && video.duration > 0.12) {
-                  video.currentTime = 0.1;
-                }
-              }}
-            />
+            <VideoFrames url={api.framesUrl(file.id)} />
             <span className="file-badge mono">VIDEO</span>
           </>
         ) : isPdf ? (
@@ -2539,8 +2573,8 @@ function FileCard({
         )}
       </div>
       <div className="file-body">
-        <div className="file-name" title={file.name}>
-          {file.name}
+        <div className="file-name" title={file.linkUrl || file.name}>
+          {file.linkUrl || file.name}
         </div>
         <div className="file-meta mono small">
           <span>{isFolder ? `${file.itemCount || 0} files` : formatBytes(file.size)}</span>
@@ -2653,8 +2687,8 @@ function FileCard({
             )}
           </>
         )}
-        <button className="icon-btn" title="Copy link" onClick={onCopyLink}>
-          <Link2 size={16} />
+        <button className="icon-btn" title={isFolder ? "Copy Tailscale link" : "Share file"} onClick={onCopyLink}>
+          {isFolder ? <Link2 size={16} /> : <Share2 size={16} />}
         </button>
         {confirmDelete ? (
           <span className="confirm">
@@ -2890,9 +2924,11 @@ function FolderPreview({ file }) {
         return (
           <div className="folder-preview-row" key={child.id}>
             <Icon size={16} strokeWidth={1.5} />
-            <span className="folder-preview-name" title={child.name}>
-              {child.name}
-            </span>
+            {child.linkUrl ? (
+              <button className="btn btn-ghost folder-preview-name" onClick={() => openExternal(child.linkUrl)}>
+                {child.linkUrl}
+              </button>
+            ) : <span className="folder-preview-name" title={child.name}>{child.name}</span>}
             <span className="mono small muted">{formatBytes(child.size)}</span>
           </div>
         );

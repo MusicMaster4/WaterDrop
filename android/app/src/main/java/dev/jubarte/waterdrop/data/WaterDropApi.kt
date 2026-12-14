@@ -20,6 +20,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
@@ -30,7 +31,15 @@ import java.util.concurrent.TimeUnit
 data class ShelfSnapshot(
     val files: List<ShelfFile>,
     val pending: List<PendingUpload>,
+    val shareLimit: Int = 1,
 )
+
+private fun JSONObject.safeLink(): String? {
+    val raw = optString("linkUrl")
+    if (!raw.startsWith("https://") && !raw.startsWith("http://")) return null
+    val url = raw.toHttpUrlOrNull() ?: return null
+    return url.toString().takeIf { url.username.isEmpty() && url.password.isEmpty() }
+}
 
 sealed interface ShelfResult {
     data class Loaded(val server: PairedServer, val snapshot: ShelfSnapshot) : ShelfResult
@@ -190,6 +199,7 @@ class WaterDropApi(
                             add(
                                 FolderChild(
                                     id = c.getString("id"),
+                                    linkUrl = c.safeLink(),
                                     name = c.optString("name", "unnamed"),
                                     mimeType = c.optString("mimeType", "application/octet-stream"),
                                     size = c.optLong("size", 0L),
@@ -211,6 +221,7 @@ class WaterDropApi(
                             downloads = f.optInt("downloads", 0),
                             itemCount = f.optInt("itemCount", children.size),
                             children = children,
+                            linkUrl = f.safeLink(),
                         )
                     )
                 }
@@ -231,8 +242,41 @@ class WaterDropApi(
                 }
             }
 
-            ShelfSnapshot(files = files, pending = pending)
+            ShelfSnapshot(files, pending, json.optJSONObject("settings")?.optInt("shareLimit", 1) ?: 1)
         }
+    }
+
+    private val shareClient by lazy {
+        client.newBuilder().readTimeout(120, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(false).followRedirects(false).build()
+    }
+
+    private suspend fun shareRequest(baseUrl: String, id: String, method: String, body: String = "{}") =
+        withContext(Dispatchers.IO) {
+            val req = Request.Builder().url(joinUrl(baseUrl, "api/shares/$id"))
+                .header("X-WaterDrop-Share", "1")
+                .method(method, body.toRequestBody(JSON_MEDIA_TYPE)).build()
+            shareClient.newCall(req).execute().use { res ->
+                if (!res.isSuccessful) throw IOException("Check the PC connection and update WaterDrop on the PC.")
+                JSONObject(res.body?.string().orEmpty())
+            }
+        }
+
+    suspend fun createLink(baseUrl: String, id: String): String {
+        val raw = shareRequest(baseUrl, id, "POST").getString("url")
+        val url = raw.toHttpUrlOrNull()
+        if (url == null || !url.isHttps || !url.host.endsWith(".trycloudflare.com") || url.fragment.isNullOrBlank()) {
+            throw IOException("Invalid external link")
+        }
+        return raw
+    }
+
+    suspend fun revokeLinks(baseUrl: String, id: String) {
+        shareRequest(baseUrl, id, "DELETE")
+    }
+
+    suspend fun saveShareLimit(baseUrl: String, limit: Int) {
+        shareRequest(baseUrl, "limit", "PATCH", JSONObject().put("limit", limit).toString())
     }
 
     suspend fun createFolder(baseUrl: String, name: String? = null): String = withContext(Dispatchers.IO) {

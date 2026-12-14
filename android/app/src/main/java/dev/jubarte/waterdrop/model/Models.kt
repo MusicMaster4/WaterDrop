@@ -23,6 +23,7 @@ data class FolderChild(
     val mimeType: String,
     val size: Long,
     val sha256: String,
+    val linkUrl: String? = null,
 )
 
 data class ShelfFile(
@@ -37,6 +38,7 @@ data class ShelfFile(
     val downloads: Int,
     val itemCount: Int = 0,
     val children: List<FolderChild> = emptyList(),
+    val linkUrl: String? = null,
 ) {
     val isFolder: Boolean get() = kind == "folder"
     val isImage: Boolean get() = !isFolder && mimeType.startsWith("image/", ignoreCase = true)

@@ -1,5 +1,6 @@
 package dev.jubarte.waterdrop.ui.components
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -66,6 +67,7 @@ fun PreviewDialog(
     baseUrl: String,
     api: WaterDropApi,
     onDownload: () -> Unit,
+    onOpenLink: (String) -> Unit,
     onCopyText: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -144,6 +146,7 @@ fun PreviewDialog(
                 contentAlignment = Alignment.Center,
             ) {
                 when {
+                    file.isVideo -> VideoFrames(baseUrl, file.id, Modifier.fillMaxWidth().height(220.dp))
                     file.isImage -> {
                         AsyncImage(
                             model = WaterDropApi.joinUrl(baseUrl, "api/files/${file.id}/preview"),
@@ -171,6 +174,7 @@ fun PreviewDialog(
                                             .fillMaxWidth()
                                             .clip(RoundedCornerShape(8.dp))
                                             .background(Noir.Panel)
+                                            .clickable(enabled = child.linkUrl != null) { child.linkUrl?.let(onOpenLink) }
                                             .border(1.dp, Noir.Line, RoundedCornerShape(8.dp))
                                             .padding(horizontal = 10.dp, vertical = 9.dp),
                                         verticalAlignment = Alignment.CenterVertically,
@@ -183,7 +187,7 @@ fun PreviewDialog(
                                         )
                                         Spacer(Modifier.width(8.dp))
                                         Text(
-                                            text = child.name,
+                                            text = child.linkUrl ?: child.name,
                                             color = Noir.Text,
                                             fontSize = 13.sp,
                                             maxLines = 1,
