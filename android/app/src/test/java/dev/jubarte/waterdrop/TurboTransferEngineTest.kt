@@ -1,6 +1,7 @@
 package dev.jubarte.waterdrop
 
 import dev.jubarte.waterdrop.model.ShelfFile
+import dev.jubarte.waterdrop.transfer.EndpointSelector
 import dev.jubarte.waterdrop.transfer.TurboTransferEngine
 import kotlinx.coroutines.test.runTest
 import okhttp3.mockwebserver.Dispatcher
@@ -123,6 +124,73 @@ class TurboTransferEngineTest {
         } finally {
             srcFile.delete()
             server.shutdown()
+        }
+    }
+
+    @Test
+    fun endpointSelectorStartsOnPrimaryAndFailsOverOnlyAfterErrors() {
+        val routes = EndpointSelector(listOf("serve", "direct", "https", "serve"))
+        assertEquals("serve", routes.pick())
+        assertEquals("serve", routes.pick())
+        routes.reportFailure("serve")
+        assertEquals("direct", routes.pick())
+        routes.reportFailure("direct")
+        assertEquals("https", routes.pick())
+        routes.reportFailure("https")
+        // Every route failed once: go back to the verified primary, never a fixed "last" route.
+        assertEquals("serve", routes.pick())
+        routes.reportSuccess("serve")
+        assertEquals("serve", routes.pick())
+    }
+
+    @Test
+    fun parallelUploadKeepsEveryChunkOnTheWorkingRoute() = runTest {
+        // Mirrors a phone connected over Serve while the advertised Direct route
+        // is unreachable: no chunk may be parked on the dead route.
+        val raw = ByteArray(612_000)
+        Random(7L).nextBytes(raw)
+        val receivedChunks = ConcurrentHashMap<Int, ByteArray>()
+
+        val good = MockWebServer()
+        good.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val offset = request.getHeader("X-WaterDrop-Chunk-Offset")?.toInt() ?: 0
+                receivedChunks[offset] = request.body.readByteArray()
+                return MockResponse().setResponseCode(200).setBody("""{"ok":true}""")
+            }
+        }
+        val dead = MockWebServer()
+        dead.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse =
+                MockResponse().setResponseCode(503)
+        }
+        good.start()
+        dead.start()
+        val srcFile = File.createTempFile("wd-up-route-", ".jpg")
+        try {
+            srcFile.writeBytes(raw)
+            TurboTransferEngine().uploadFile(
+                uploadId = "33333333-3333-4333-8333-333333333333",
+                sourceFile = srcFile,
+                displayName = "Screenshot.jpg",
+                mimeType = "image/jpeg",
+                folderId = null,
+                endpoints = listOf(
+                    good.url("/drop/").toString(),
+                    dead.url("/drop/").toString(),
+                ),
+            ) {}
+            assertTrue("expected a multi-chunk upload", receivedChunks.size >= 2)
+            assertEquals(0, dead.requestCount)
+            val assembled = ByteArray(raw.size)
+            for ((offset, bytes) in receivedChunks) {
+                System.arraycopy(bytes, 0, assembled, offset, bytes.size)
+            }
+            assertArrayEquals(raw, assembled)
+        } finally {
+            srcFile.delete()
+            good.shutdown()
+            dead.shutdown()
         }
     }
 

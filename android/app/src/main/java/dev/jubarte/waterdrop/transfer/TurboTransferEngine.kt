@@ -200,7 +200,7 @@ class TurboTransferEngine(
         }
         val initialWorkers = min(maxWorkers, INITIAL_WORKERS)
 
-        val healthyEndpoints = java.util.concurrent.CopyOnWriteArrayList(endpoints)
+        val routes = EndpointSelector(endpoints)
         val speedTracker = SpeedTracker()
         val downloadedBytes = AtomicLong(0L)
         val compressedFlag = AtomicBoolean(false)
@@ -251,15 +251,6 @@ class TurboTransferEngine(
             val task = ChunkTask(seq = allocatedSeq++, start = cursor, length = len)
             cursor += len
             task
-        }
-
-        fun pickEndpoint(workerId: Int, attempt: Int): String {
-            val list = healthyEndpoints
-            return if (list.isNotEmpty() && attempt < 2) {
-                list[(workerId + attempt) % list.size]
-            } else {
-                endpoints.last()
-            }
         }
 
         RandomAccessFile(targetFile, "rw").use { raf ->
@@ -352,9 +343,10 @@ class TurboTransferEngine(
                             var ok = false
                             for (attempt in 0..RETRY_DELAYS_MS.size) {
                                 if (!isActive) throw CancellationException("Cancelled")
-                                val ep = pickEndpoint(workerId, attempt)
+                                val ep = routes.pick()
                                 try {
                                     fetchChunkOnce(task, ep)
+                                    routes.reportSuccess(ep)
                                     ok = true
                                     if (maxWorkers > initialWorkers &&
                                         size >= 4L * 1024L * 1024L &&
@@ -370,9 +362,7 @@ class TurboTransferEngine(
                                     throw ce
                                 } catch (err: Throwable) {
                                     lastError = err
-                                    if (healthyEndpoints.size > 1) {
-                                        healthyEndpoints.remove(ep)
-                                    }
+                                    routes.reportFailure(ep)
                                     if (attempt < RETRY_DELAYS_MS.size) {
                                         delay(RETRY_DELAYS_MS[attempt])
                                     }
@@ -747,7 +737,7 @@ class TurboTransferEngine(
         }
         val initialWorkers = min(maxWorkers, INITIAL_WORKERS)
 
-        val healthyEndpoints = java.util.concurrent.CopyOnWriteArrayList(endpoints)
+        val routes = EndpointSelector(endpoints)
         val speedTracker = SpeedTracker()
         val completedBytes = AtomicLong(initialCompleted)
         val inFlight = ConcurrentHashMap<Int, Long>()
@@ -813,15 +803,6 @@ class TurboTransferEngine(
             val task = UploadChunkTask(id = allocatedId++, start = rangeCursor, length = len)
             rangeCursor += len
             task
-        }
-
-        fun pickEndpoint(workerId: Int, attempt: Int): String {
-            val list = healthyEndpoints
-            return if (list.isNotEmpty() && attempt < 2) {
-                list[(workerId + attempt) % list.size]
-            } else {
-                endpoints.last()
-            }
         }
 
         suspend fun sendChunkOnce(task: UploadChunkTask, baseUrl: String) {
@@ -922,9 +903,10 @@ class TurboTransferEngine(
                         var ok = false
                         for (attempt in 0..RETRY_DELAYS_MS.size) {
                             if (!isActive) throw CancellationException("Cancelled")
-                            val ep = pickEndpoint(workerId, attempt)
+                            val ep = routes.pick()
                             try {
                                 sendChunkOnce(task, ep)
+                                routes.reportSuccess(ep)
                                 inFlight.remove(task.id)
                                 completedBytes.addAndGet(task.length)
                                 emit()
@@ -946,7 +928,7 @@ class TurboTransferEngine(
                                 inFlight.remove(task.id)
                                 emit(force = true)
                                 lastError = err
-                                if (healthyEndpoints.size > 1) healthyEndpoints.remove(ep)
+                                routes.reportFailure(ep)
                                 if (attempt < RETRY_DELAYS_MS.size) {
                                     delay(RETRY_DELAYS_MS[attempt])
                                 }
