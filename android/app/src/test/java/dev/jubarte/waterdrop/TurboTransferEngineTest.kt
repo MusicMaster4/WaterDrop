@@ -1,6 +1,7 @@
 package dev.jubarte.waterdrop
 
 import dev.jubarte.waterdrop.model.ShelfFile
+import dev.jubarte.waterdrop.transfer.AdaptiveConcurrency
 import dev.jubarte.waterdrop.transfer.EndpointSelector
 import dev.jubarte.waterdrop.transfer.TurboTransferEngine
 import kotlinx.coroutines.test.runTest
@@ -196,4 +197,68 @@ class TurboTransferEngineTest {
 
     private fun sha256(bytes: ByteArray): String =
         MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+
+    @Test
+    fun adaptiveChunkSizeStaysLargeOnSlowMultiGigabyteTransfers() {
+        // Mirrors downloading a 3.33 GB video at 2.71 MB/s over 5G/DERP: chunks
+        // must stay >= 3 MB instead of collapsing to 256 KB (13,000+ HTTP requests).
+        val threeGb = 3_330L * 1024L * 1024L
+        val dlChunk = TurboTransferEngine.computeAdaptiveChunkSize(
+            remaining = threeGb - 8L * 1024L * 1024L,
+            totalSize = threeGb,
+            allocatedCount = 8,
+            activeWorkers = 4,
+            speedBps = 2.71 * 1024.0 * 1024.0,
+            isParallel = true,
+            isUpload = false,
+        )
+        assertTrue("expected >= 3 MB download chunk, got $dlChunk", dlChunk >= 3L * 1024L * 1024L)
+
+        val ulChunk = TurboTransferEngine.computeAdaptiveChunkSize(
+            remaining = threeGb - 8L * 1024L * 1024L,
+            totalSize = threeGb,
+            allocatedCount = 8,
+            activeWorkers = 4,
+            speedBps = 2.71 * 1024.0 * 1024.0,
+            isParallel = true,
+            isUpload = true,
+        )
+        assertTrue("expected >= 3 MB upload chunk, got $ulChunk", ulChunk >= 3L * 1024L * 1024L)
+
+        // Tail splitting still splits the final remaining range across active workers.
+        val tailChunk = TurboTransferEngine.computeAdaptiveChunkSize(
+            remaining = 2L * 1024L * 1024L,
+            totalSize = threeGb,
+            allocatedCount = 100,
+            activeWorkers = 4,
+            speedBps = 2.71 * 1024.0 * 1024.0,
+            isParallel = true,
+            isUpload = false,
+        )
+        assertEquals(512L * 1024L, tailChunk)
+    }
+
+    @Test
+    fun adaptiveConcurrencyScalesOnFastLinkAndSettlesOnCongestedLink() {
+        // Congested / DERP link: 4 workers get 3 MB/s, probing 6 workers yields 2.9 MB/s -> reverts to 4.
+        val congested = AdaptiveConcurrency(initialWorkers = 4, maxWorkers = 12, minEvalMs = 450L, startTimeMs = 0L)
+        assertEquals(4, congested.targetWorkers())
+        congested.onChunkComplete(totalBytes = 1_500_000L, nowMs = 300L)
+        assertEquals(6, congested.onChunkComplete(totalBytes = 3_000_000L, nowMs = 1000L))
+        congested.onChunkComplete(totalBytes = 4_400_000L, nowMs = 1300L)
+        assertEquals(4, congested.onChunkComplete(totalBytes = 5_900_000L, nowMs = 2000L))
+
+        // Fast LAN link (>25 MB/s): jumps +4 when throughput keeps improving >10%.
+        val fast = AdaptiveConcurrency(initialWorkers = 4, maxWorkers = 16, minEvalMs = 450L, startTimeMs = 0L)
+        fast.onChunkComplete(totalBytes = 15_000_000L, nowMs = 300L)
+        assertEquals(8, fast.onChunkComplete(totalBytes = 30_000_000L, nowMs = 1000L)) // 30 MB/s -> +4
+        fast.onChunkComplete(totalBytes = 55_000_000L, nowMs = 1300L)
+        assertEquals(12, fast.onChunkComplete(totalBytes = 80_000_000L, nowMs = 2000L)) // 50 MB/s -> +4
+
+        // Error during probing reverts immediately to the stable baseline.
+        val flaky = AdaptiveConcurrency(initialWorkers = 4, maxWorkers = 12, minEvalMs = 450L, startTimeMs = 0L)
+        flaky.onChunkComplete(totalBytes = 1_500_000L, nowMs = 300L)
+        assertEquals(6, flaky.onChunkComplete(totalBytes = 3_000_000L, nowMs = 1000L))
+        assertEquals(4, flaky.onChunkError(nowMs = 1200L, totalBytes = 3_500_000L))
+    }
 }

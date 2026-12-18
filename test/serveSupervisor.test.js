@@ -89,3 +89,27 @@ test("coalesces overlapping checks into one publication attempt", async () => {
   assert.equal(firstResult.ok, true);
   assert.equal(secondResult.ok, true);
 });
+
+test("publishes raw TCP serve forwarder when HTTPS /drop is already up", async () => {
+  const tcpPorts = [];
+  const supervisor = createServeSupervisor({
+    tailscale: {
+      inspect: async () => ({
+        running: true,
+        loggedIn: true,
+        servePathConfigured: true,
+        serveTcpConfigured: false,
+      }),
+      configureServe: async () => ({ ok: true }),
+      configureTcpServe: async (port) => {
+        tcpPorts.push(port);
+        return { ok: true };
+      },
+    },
+    getPort: () => 41737,
+  });
+
+  const result = await supervisor.ensureAvailable();
+  assert.equal(result.ok, true);
+  assert.deepEqual(tcpPorts, [41737]);
+});

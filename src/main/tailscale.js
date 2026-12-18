@@ -114,6 +114,18 @@ function findServeHandler(config, pathName = "/drop") {
   return null;
 }
 
+function findTcpServeForward(config, port) {
+  const tcp = config && config.TCP ? config.TCP : {};
+  const entry = tcp[String(port)];
+  return entry && typeof entry.TCPForward === "string" ? entry.TCPForward : null;
+}
+
+function tcpForwardTargetsPort(forward, port) {
+  const raw = String(forward || "").trim().replace(/^tcp:\/\//i, "");
+  const match = raw.match(/^(127\.0\.0\.1|localhost|\[::1\]):(\d+)$/i);
+  return Boolean(match && Number(match[2]) === Number(port));
+}
+
 function proxyTargetsPort(proxy, port) {
   try {
     const target = new URL(String(proxy || ""));
@@ -172,10 +184,13 @@ async function inspect(port, { httpsPort, httpsPorts } = {}) {
   const serve = await serveStatus();
   const handler = serve.ok ? findServeHandler(serve.config, "/drop") : null;
   const serveProxyMatches = Boolean(handler && proxyTargetsPort(handler.proxy, port));
-  const origin = serveProxyMatches
+  const tcpForward = serve.ok ? findTcpServeForward(serve.config, port) : null;
+  const serveTcpMatches = Boolean(tcpForward && tcpForwardTargetsPort(tcpForward, port));
+  const origin = serveProxyMatches || serveTcpMatches
     ? await probeLocalOrigin(port)
     : { reachable: false, message: handler ? "Tailscale Serve points to a different WaterDrop port" : "" };
   const servePathConfigured = serveProxyMatches && origin.reachable;
+  const serveTcpConfigured = serveTcpMatches && origin.reachable;
   const serveUrl = ts.dnsName ? `https://${ts.dnsName}/drop/` : null;
   const directUrl = ts.tailnetIp ? `http://${ts.tailnetIp}:${port}/drop/` : null;
   const localUrl = `http://127.0.0.1:${port}/drop/`;
@@ -211,6 +226,8 @@ async function inspect(port, { httpsPort, httpsPorts } = {}) {
     serveProxyMatches,
     serveOriginReachable: origin.reachable,
     servePathConfigured,
+    serveTcpConfigured,
+    serveTcpForward: tcpForward,
     serveProxy: handler ? handler.proxy : null,
     serveUrl,
     directUrl,
@@ -235,12 +252,33 @@ async function provisionCert(dnsName, certPath, keyPath) {
   return { ok: true, message: result.stdout.trim() || "cert ready" };
 }
 
+// Expose the raw HTTP port via Tailscale's userspace TCP forwarder so native
+// clients can reach http://<tailnetIp>:<port>/drop/ directly over WireGuard
+// even when Windows Firewall blocks WaterDrop.exe — eliminating both TLS
+// double-encryption and Go reverse-proxy overhead.
+async function configureTcpServe(port) {
+  const numericPort = Number(port);
+  if (!Number.isInteger(numericPort) || numericPort <= 0) {
+    return { ok: false, message: "Invalid port" };
+  }
+  const result = await run(
+    ["serve", "--bg", "--yes", `--tcp=${numericPort}`, `tcp://127.0.0.1:${numericPort}`],
+    15000
+  );
+  return {
+    ok: result.ok,
+    message: result.ok ? result.stdout.trim() : result.message || "tailscale tcp serve failed",
+  };
+}
+
 async function configureServe(port) {
   const target = `http://127.0.0.1:${port}`;
   const result = await run(["serve", "--bg", "--yes", "--set-path", "/drop", target], 15000);
   if (!result.ok) {
     return { ok: false, message: result.message || "tailscale serve failed" };
   }
+  // Best-effort raw TCP forwarder alongside /drop HTTPS Serve.
+  await configureTcpServe(port).catch(() => {});
   const info = await inspect(port);
   if (!info.servePathConfigured) {
     return {
@@ -255,8 +293,10 @@ async function configureServe(port) {
 module.exports = {
   buildPairUrl,
   configureServe,
+  configureTcpServe,
   exePath,
   findServeHandler,
+  findTcpServeForward,
   inspect,
   probeLocalOrigin,
   provisionCert,
@@ -264,4 +304,5 @@ module.exports = {
   run,
   serveStatus,
   status,
+  tcpForwardTargetsPort,
 };

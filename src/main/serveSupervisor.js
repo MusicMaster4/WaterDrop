@@ -18,6 +18,7 @@ function createServeSupervisor({
   let timer = null;
   let inFlight = null;
   let lastReportedFailure = "";
+  let tcpServeFailedPort = null;
 
   function reportFailure(context, error) {
     const message = error?.message || String(error || "Unknown error");
@@ -52,6 +53,21 @@ function createServeSupervisor({
         }
         if (current.servePathConfigured) {
           clearFailure();
+          if (
+            current.serveTcpConfigured === false &&
+            tcpServeFailedPort !== port &&
+            typeof tailscale.configureTcpServe === "function"
+          ) {
+            const tcpResult = await tailscale.configureTcpServe(port);
+            if (!tcpResult?.ok) {
+              tcpServeFailedPort = port;
+              reportFailure("tcp serve auto-publish failed", tcpResult?.message || "tailscale tcp serve failed");
+            } else {
+              tcpServeFailedPort = null;
+            }
+          } else if (current.serveTcpConfigured) {
+            tcpServeFailedPort = null;
+          }
           return { ok: true, repaired: false, info: current };
         }
 

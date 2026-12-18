@@ -27,6 +27,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 data class ShelfSnapshot(
     val files: List<ShelfFile>,
@@ -57,6 +58,8 @@ class WaterDropApi(
     private val client: OkHttpClient = TransferHttpClient.apiClient,
     private val sseClient: OkHttpClient = TransferHttpClient.sseClient,
 ) {
+
+    private val lastDirectUpgradeCheckMs = AtomicLong(0L)
 
     private val probeClient: OkHttpClient by lazy {
         client.newBuilder()
@@ -150,6 +153,9 @@ class WaterDropApi(
 
     // A failed list request alone says nothing about PC reachability. Check
     // the paired routes and only switch once the new route serves a valid list.
+    // When running on a slower fallback (Serve/HTTPS), opportunistically check
+    // whether Direct HTTP over WireGuard (including Tailscale TCP Serve) has
+    // become reachable and upgrade transparently.
     suspend fun refreshShelf(server: PairedServer): ShelfResult = coroutineScope {
         suspend fun load(candidate: PairedServer): ShelfResult.Loaded? = try {
             ShelfResult.Loaded(candidate, fetchFiles(candidate.activeUrl))
@@ -159,7 +165,35 @@ class WaterDropApi(
             null
         }
 
-        load(server)?.let { return@coroutineScope it }
+        load(server)?.let { loaded ->
+            if (server.transportLabel != "Direct") {
+                val now = System.currentTimeMillis()
+                val prev = lastDirectUpgradeCheckMs.get()
+                if ((prev == 0L || now - prev >= DIRECT_UPGRADE_COOLDOWN_MS) &&
+                    lastDirectUpgradeCheckMs.compareAndSet(prev, now)
+                ) {
+                    val discovered = if (server.directUrl.isNullOrBlank()) {
+                        withContext(Dispatchers.IO) { runCatching { fetchNetworkDiscovery(server.activeUrl) }.getOrNull() }
+                    } else {
+                        null
+                    }
+                    val directUrl = server.directUrl?.takeIf { it.isNotBlank() } ?: discovered?.first
+                    if (!directUrl.isNullOrBlank() && directUrl != server.activeUrl) {
+                        if (probeEndpoint(directUrl, "Direct") != null) {
+                            val upgraded = server.copy(
+                                directUrl = directUrl,
+                                httpsUrls = (server.httpsUrls + discovered?.second.orEmpty()).distinct(),
+                                serveUrl = server.serveUrl ?: discovered?.third,
+                                activeUrl = directUrl,
+                                transportLabel = "Direct",
+                            )
+                            load(upgraded)?.let { return@coroutineScope it }
+                        }
+                    }
+                }
+            }
+            return@coroutineScope loaded
+        }
         val routes = ParsedPairing(server.name, server.directUrl, server.httpsUrls, server.serveUrl)
             .candidateEndpoints() + (server.activeUrl to server.transportLabel)
         val reachable = routes.distinctBy { it.first }.map { (url, label) ->
@@ -168,9 +202,20 @@ class WaterDropApi(
         if (reachable.isEmpty()) return@coroutineScope ShelfResult.Unreachable
 
         // Retry the current route last in case a proxy can ping but cannot list.
-        for (route in reachable.sortedBy { it.baseUrl == server.activeUrl }) {
+        val priority = mapOf("Direct" to 0, "HTTPS" to 1, "Serve" to 2)
+        val ordered = reachable.sortedWith(
+            compareBy<ProbeResult> { it.baseUrl == server.activeUrl }
+                .thenBy { priority[it.transportLabel] ?: 9 }
+                .thenBy { it.latencyMs }
+        )
+        for (route in ordered) {
             val candidate = server.copy(activeUrl = route.baseUrl, transportLabel = route.transportLabel)
-            load(candidate)?.let { return@coroutineScope it }
+            load(candidate)?.let {
+                if (route.transportLabel != "Direct") {
+                    lastDirectUpgradeCheckMs.set(System.currentTimeMillis())
+                }
+                return@coroutineScope it
+            }
         }
         ShelfResult.ListUnavailable
     }
@@ -414,6 +459,7 @@ class WaterDropApi(
 
     companion object {
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        private const val DIRECT_UPGRADE_COOLDOWN_MS = 60_000L
 
         fun joinUrl(baseUrl: String, relative: String): String {
             val root = if (baseUrl.endsWith("/")) baseUrl else "$baseUrl/"

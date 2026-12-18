@@ -33,9 +33,10 @@ async function openTunnel(handler, onLost, signal) {
     verifyBinary(),
   ]);
   const server = https.createServer({
-    key: pem.private, cert: pem.cert, maxHeaderSize: 8192,
+    key: pem.private, cert: pem.cert, maxHeaderSize: 8192, highWaterMark: 512 * 1024,
     requestTimeout: 15000, headersTimeout: 10000, keepAliveTimeout: 5000,
   }, handler);
+  server.on("secureConnection", socket => socket.setNoDelay(true));
   server.maxConnections = 64;
   const temp = await fs.mkdtemp(path.join(os.tmpdir(), "wd-tunnel-"));
   let child;

@@ -139,7 +139,7 @@ function createShares(store, connect = openTunnel) {
         "Content-Type": "application/octet-stream",
         "Accept-Ranges": "none",
       });
-      await pipeline(fs.createReadStream(store.pathFor(file)), res);
+      await pipeline(fs.createReadStream(store.pathFor(file), { highWaterMark: 1024 * 1024 }), res);
       store.scheduleDownloadRecord(file.id);
     } finally {
       transfers--;

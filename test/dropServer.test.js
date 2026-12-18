@@ -1027,3 +1027,68 @@ test("folder ZIP response includes exact Content-Length and renderer CSP allows 
     await fs.rm(root, { recursive: true, force: true });
   }
 });
+
+test("pooled read handles stream multi-MB parallel chunks and release cleanly on delete", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "waterdrop-pool-test-"));
+  const rendererDir = path.join(root, "renderer");
+  const dataDir = path.join(root, "data");
+  const downloads = path.join(root, "downloads");
+  await fs.mkdir(rendererDir, { recursive: true });
+  await fs.writeFile(path.join(rendererDir, "index.html"), "<!doctype html><title>WaterDrop</title>");
+
+  const server = await createDropServer({ dataDir, defaultDownloadDir: downloads, rendererDir, port: 48140 });
+  try {
+    const base = server.localUrl;
+    const payload = crypto.randomBytes(6 * 1024 * 1024); // 6 MB incompressible binary
+    const expectedHash = sha256(payload);
+    const id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    const chunkSize = 1536 * 1024; // 1.5 MB chunks (exercises double-buffered upload + RAM hash ring)
+
+    const offsets = [];
+    for (let start = 0; start < payload.length; start += chunkSize) offsets.push(start);
+
+    const responses = await Promise.all(
+      offsets.map((start) => {
+        const end = Math.min(payload.length, start + chunkSize);
+        return fetch(new URL("api/files/raw", base), {
+          method: "POST",
+          body: payload.subarray(start, end),
+          headers: {
+            "Content-Type": "video/mp4",
+            "X-WaterDrop-File-Name": encodeURIComponent("clip.mp4"),
+            "X-WaterDrop-Mime-Type": "video/mp4",
+            "X-WaterDrop-Upload-Id": id,
+            "X-WaterDrop-Chunk-Offset": String(start),
+            "X-WaterDrop-Total-Size": String(payload.length),
+          },
+        });
+      })
+    );
+    const finalRes = responses.find((r) => r.status === 201);
+    assert.ok(finalRes, "Expected 201 on final chunk");
+    const committed = (await finalRes.json()).files[0];
+    assert.equal(committed.sha256, expectedHash);
+
+    // Parallel chunk downloads share the pooled read FileHandle.
+    const parts = await Promise.all(
+      offsets.map(async (start, idx) => {
+        const len = Math.min(chunkSize, payload.length - start);
+        const res = await fetch(new URL(`api/files/${id}/chunk?offset=${start}&length=${len}`, base), {
+          headers: idx > 0 ? { "X-WaterDrop-No-Count": "1" } : {},
+        });
+        assert.equal(res.status, 200);
+        return Buffer.from(await res.arrayBuffer());
+      })
+    );
+    assert.equal(sha256(Buffer.concat(parts)), expectedHash);
+    assert.equal(server.store.readHandles.size, 1);
+
+    // Deleting the file immediately must close its pooled read handle without EBUSY on Windows.
+    const del = await fetch(new URL(`api/files/${id}`, base), { method: "DELETE" });
+    assert.equal(del.status, 200);
+    assert.equal(server.store.readHandles.size, 0);
+  } finally {
+    await server.close();
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
