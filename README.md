@@ -130,6 +130,14 @@ Send an HTTP or HTTPS address as text. Tap its card to open it in your browser, 
 
 The PC samples 30 frames across each supported video and sends a single JPEG sheet to the shelf. The app cycles through the frames every 250 ms. Videos that Chromium cannot decode keep a generic video icon and remain downloadable.
 
+## Large files on Android
+
+Keep Tailscale connected on both devices. For individual files of at least 16 MiB, Android starts transferring on the paired route while checking whether it can reach the PC directly on the same IPv4 subnet. Android compares the first completed chunks and returns to the paired connection when local throughput is substantially lower. After a local connection drops, the workers share a reconnect attempt. The transfer badge shows the number of parallel workers. A 500 Mbps connection carries at most 62.5 MB/s before overhead. On a local transfer, the Wi-Fi link, PC network adapter and storage determine the actual limit.
+
+The local path uses the PC's existing Tailscale HTTPS certificate. Android checks its hostname, trust chain and public-key pin. The paired connection issues a two-minute ticket for one file ID and one direction. Android refreshes the ticket over the paired connection during long transfers. Only the reachability check and that file's chunks can use the ticket. Shelf browsing and management remain on the private connection.
+
+If HTTPS certificates are unavailable, the Wi-Fi isolates clients, or a firewall blocks the connection, the app continues over Tailscale. On a trusted network, administrators can allow the installed WaterDrop executable to receive TCP from the local subnet on the first direct HTTPS port (normally 41843). Check existing explicit block rules first, as Windows gives them precedence. Keep the rule scoped to the intended executable, interface, subnet and port. No router port forwarding is needed.
+
 ## External links
 
 Choose **Share file → Create external link** on the PC or **⋮ → Share external link → Create link** on Android. Keep the PC awake and WaterDrop running. Initial setup can take several seconds. Use **Copy Tailscale link** for private transfers.
@@ -145,6 +153,12 @@ Choose **Share file → Create external link** on the PC or **⋮ → Share exte
 - Files stay on the PC until deleted or expired (seven days by default). External transfers stream from the PC without uploading a stored copy to a hosting service.
 - Keep the pairing QR and shelf address private. Creating an external link leaves Tailscale Serve unchanged.
 - Windows builds fetch the pinned cloudflared binary and its license from upstream and verify their SHA-256 digests. The app starts the tunnel only on explicit sharing and keeps the empty tunnel ready for up to 90 seconds after the last download to speed up consecutive shares. Used links and tickets remain invalid.
+
+## Transfer benchmark
+
+With Node, JDK 17 and the Android SDK configured, run `node scripts/benchmark-transfer.js 256:0:0 256:80:20`. Each argument specifies MiB, aggregate Mbps (zero for unlimited) and added request latency in milliseconds, separated by colons. The script starts a temporary loopback shelf and runs the Android transfer engine on the desktop JVM. It verifies SHA-256 on upload and download, then writes timings to `output/transfer-*.csv`. Allow three times the largest test file size in free temporary space. This benchmark excludes the VPN, physical Wi-Fi and Android MediaStore.
+
+To model a faster local path, run `node scripts/benchmark-transfer.js --lan=500 5437:80:20`. The test runs two separate loopback links and uses a temporary TLS certificate trusted only by the test client. The local link can carry 500 Mbps and the paired route can carry 80 Mbps. To test recovery from two connection drops after the first 128 and 256 MiB on the TLS link, run `node scripts/benchmark-transfer.js --lan=500 --disconnect=128,256 1024:24:150`. Rates are reported in decimal MB/s and include the time to retry failed chunks.
 
 ## Updates
 

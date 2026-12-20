@@ -1039,10 +1039,10 @@ test("pooled read handles stream multi-MB parallel chunks and release cleanly on
   const server = await createDropServer({ dataDir, defaultDownloadDir: downloads, rendererDir, port: 48140 });
   try {
     const base = server.localUrl;
-    const payload = crypto.randomBytes(6 * 1024 * 1024); // 6 MB incompressible binary
+    const payload = crypto.randomBytes(9 * 1024 * 1024 + 43); // Includes a partial last block
     const expectedHash = sha256(payload);
     const id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
-    const chunkSize = 1536 * 1024; // 1.5 MB chunks (exercises double-buffered upload + RAM hash ring)
+    const chunkSize = 4 * 1024 * 1024; // Reuse both download buffers within a request.
 
     const offsets = [];
     for (let start = 0; start < payload.length; start += chunkSize) offsets.push(start);
@@ -1083,10 +1083,197 @@ test("pooled read handles stream multi-MB parallel chunks and release cleanly on
     assert.equal(sha256(Buffer.concat(parts)), expectedHash);
     assert.equal(server.store.readHandles.size, 1);
 
+    // A positioned read may return fewer bytes than requested without EOF.
+    const { handle } = server.store.readHandles.values().next().value;
+    const read = handle.read.bind(handle);
+    handle.read = (buffer, start, length, position) => read(buffer, start, Math.min(73_001, length), position);
+    const short = await fetch(new URL(`api/files/${id}/chunk?offset=17&length=${chunkSize + 1}`, base));
+    assert.deepEqual(Buffer.from(await short.arrayBuffer()), payload.subarray(17, 18 + chunkSize));
+
     // Deleting the file immediately must close its pooled read handle without EBUSY on Windows.
     const del = await fetch(new URL(`api/files/${id}`, base), { method: "DELETE" });
     assert.equal(del.status, 200);
     assert.equal(server.store.readHandles.size, 0);
+  } finally {
+    await server.close();
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+async function chunkFixture(t, size) {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "waterdrop-ranges-"));
+  const server = await createDropServer({
+    dataDir: path.join(root, "data"), defaultDownloadDir: root, rendererDir: root, port: 48170,
+    bindHost: "127.0.0.1",
+  });
+  t.after(async () => {
+    await server.close();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const id = crypto.randomUUID();
+  const send = (offset, body, length = body.length) => fetch(new URL("api/files/raw", server.localUrl), {
+    method: "POST", body,
+    headers: {
+      "X-WaterDrop-Upload-Id": id, "X-WaterDrop-File-Name": "ranges.bin",
+      "X-WaterDrop-Chunk-Offset": String(offset), "X-WaterDrop-Total-Size": String(size),
+      "X-WaterDrop-Chunk-Length": String(length),
+    },
+  });
+  const status = async () => (await fetch(new URL(`api/uploads/${id}/status`, server.localUrl))).json();
+  return { store: server.store, id, send, status };
+}
+
+function barrier() {
+  let release;
+  const wait = new Promise((resolve) => { release = resolve; });
+  return { wait, release };
+}
+
+test("overlapping ranges cannot complete a file with holes or rewrite committed bytes", async (t) => {
+  const { store, id, send, status } = await chunkFixture(t, 12);
+  assert.equal((await send(4, "efgh")).status, 200);
+  assert.equal((await send(4, "XX")).status, 409);
+  assert.equal((await send(2, "XXX")).status, 409);
+  assert.equal((await send(6, "XXX")).status, 409);
+  assert.equal((await send(3, "XXXXXXXX")).status, 409);
+  assert.equal((await send(4, "XXXX")).status, 200); // Exact replay is drained.
+  assert.equal((await status()).receivedBytes, 4);
+  assert.equal((await send(0, "abc", 4)).status, 500); // Failed reservation is reusable.
+  assert.equal((await send(0, "abcd")).status, 200);
+  assert.equal((await send(8, "ijkl")).status, 201);
+  const file = store.get(id);
+  assert.equal(await fs.readFile(store.pathFor(file), "utf8"), "abcdefghijkl");
+  assert.equal(file.sha256, sha256(Buffer.from("abcdefghijkl")));
+});
+
+test("a pending disk write owns its range and exact retries share its result", async (t) => {
+  const { store, id, send, status } = await chunkFixture(t, 12);
+  assert.equal((await send(0, "abcd")).status, 200);
+  const session = store.uploadSessions.get(id);
+  const started = barrier();
+  const resume = barrier();
+  const write = session.handle.write.bind(session.handle);
+  let writes = 0;
+  session.handle.write = async (...args) => {
+    writes++;
+    started.release();
+    await resume.wait;
+    return write(...args);
+  };
+  const first = send(8, "ijkl");
+  await started.wait;
+  try {
+    assert.equal((await send(7, "XX")).status, 409);
+    assert.equal((await send(8, "XX")).status, 409);
+    assert.equal((await status()).receivedBytes, 4);
+    // Wait until the duplicate has been drained without a second disk write.
+    const replay = barrier();
+    const original = store.writeUploadChunk.bind(store);
+    store.writeUploadChunk = (options) => {
+      options.req.once("end", replay.release);
+      return original(options);
+    };
+    const retry = send(8, "XXXX");
+    assert.equal(await Promise.race([replay.wait, retry]), undefined, "Retry finished before disk write");
+    resume.release();
+    assert.equal((await first).status, 200);
+    assert.equal((await retry).status, 200);
+    assert.equal(writes, 1);
+    assert.equal((await status()).receivedBytes, 8);
+    assert.equal((await send(4, "efgh")).status, 201);
+    assert.equal(store.get(id).sha256, sha256(Buffer.from("abcdefghijkl")));
+  } finally {
+    resume.release();
+  }
+});
+
+test("status and retries wait for a single metadata commit", async (t) => {
+  const { store, id, send, status } = await chunkFixture(t, 8);
+  assert.equal((await send(0, "abcd")).status, 200);
+  const saving = barrier();
+  const resume = barrier();
+  const save = store.saveFiles.bind(store);
+  let saves = 0;
+  store.saveFiles = async () => {
+    saves++;
+    saving.release();
+    await resume.wait;
+    return save();
+  };
+  const last = send(4, "efgh");
+  await saving.wait;
+  try {
+    const pending = await status();
+    assert.equal(pending.finalizing, true);
+    assert.equal(pending.receivedBytes, 8);
+    assert.ok(!pending.completed);
+    const replay = barrier();
+    const original = store.writeUploadChunk.bind(store);
+    store.writeUploadChunk = async (options) => {
+      const session = await original(options);
+      replay.release();
+      return session;
+    };
+    const retry = send(4, "efgh");
+    assert.equal(await Promise.race([replay.wait, retry]), undefined, "Retry finished before commit");
+    resume.release();
+    assert.equal((await last).status, 201);
+    const result = await retry;
+    assert.equal(result.status, 200);
+    const body = await result.json();
+    assert.equal(body.duplicate, true);
+    assert.equal(body.files[0].id, id);
+    assert.equal(saves, 1);
+    assert.equal((await status()).completed, true);
+    assert.equal(store.uploadSessions.size, 0);
+  } finally {
+    resume.release();
+  }
+});
+
+test("failed metadata commits do not leave phantom completed uploads", async (t) => {
+  const { store, id, send, status } = await chunkFixture(t, 8);
+  const save = store.saveFiles.bind(store);
+  store.saveFiles = async () => { throw new Error("Disk full"); };
+  assert.equal((await send(0, "abcdefgh")).status, 500);
+  assert.deepEqual(await status(), { exists: false });
+  assert.equal(store.get(id), null);
+  assert.equal(store.uploadSessions.size, 0);
+  store.saveFiles = save;
+  assert.equal((await send(0, "abcdefgh")).status, 201);
+  assert.equal((await status()).completed, true);
+});
+
+test("a slow upload renews its idle timers and keeps progress exact on retries", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "waterdrop-idle-"));
+  const server = await createDropServer({
+    dataDir: path.join(root, "data"), defaultDownloadDir: root, rendererDir: root, port: 48160,
+    bindHost: "127.0.0.1",
+  });
+  try {
+    const id = crypto.randomUUID();
+    const send = (offset) => fetch(new URL("api/files/raw", server.localUrl), {
+      method: "POST", body: Buffer.alloc(100, offset),
+      headers: {
+        "X-WaterDrop-Upload-Id": id, "X-WaterDrop-File-Name": "movie.mp4",
+        "X-WaterDrop-Chunk-Offset": String(offset), "X-WaterDrop-Total-Size": "300",
+      },
+    });
+    assert.equal((await send(0)).status, 200);
+    const session = server.store.uploadSessions.get(id);
+    session.lastRefresh -= 60_000;
+    let refreshed = 0;
+    for (const entry of [session, server.store.pendingUploads.get(id)]) {
+      const refresh = entry.timer.refresh.bind(entry.timer);
+      entry.timer.refresh = () => { refreshed++; return refresh(); };
+    }
+    assert.equal((await send(100)).status, 200);
+    assert.equal(refreshed, 2);
+    assert.equal((await send(100)).status, 200);
+    assert.equal(session.liveBytes, 0);
+    assert.equal(session.receivedBytes, 200);
+    assert.equal((await send(200)).status, 201);
+    assert.equal(server.store.uploadSessions.size, 0);
   } finally {
     await server.close();
     await fs.rm(root, { recursive: true, force: true });

@@ -13,9 +13,7 @@ import android.system.OsConstants
 import dev.jubarte.waterdrop.data.WaterDropApi
 import dev.jubarte.waterdrop.model.ShelfFile
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -127,7 +125,7 @@ internal class AdaptiveConcurrency(
             Phase.BASELINE -> {
                 bestBps = windowBps
                 bestWorkers = targetWorkers
-                if (phaseErrors == 0 && targetWorkers < maxWorkers) {
+                if (phaseErrors == 0 && windowBps >= 256 * 1024 && targetWorkers < maxWorkers) {
                     targetWorkers = min(maxWorkers, targetWorkers + step)
                     phase = Phase.PROBING
                 } else {
@@ -168,18 +166,21 @@ internal class AdaptiveConcurrency(
  * Advantages over mobile browsers:
  *  - Unlimited file size: writes parallel download chunks directly to disk (and
  *    straight into pending MediaStore files on Android Q+) via coalesced 256 KB
- *    positioned `FileChannel.write(buf, pos)` calls (0 RAM ceiling, 0 post-copy).
+ *    positioned `FileChannel.write(buf, pos)` calls.
  *  - Throughput-guided adaptive concurrency (starts at 4 HTTP/1.1 sockets and
  *    scales up only when speed genuinely improves) paired with RTT-aware large
  *    streaming chunks (2-24 MB on large files) to eliminate stop-and-wait RTT
  *    stalls and TCP-over-TCP bufferbloat on 5G/DERP links.
- *  - Zero-copy parallel reads directly from Android `ContentResolver`
- *    `FileChannel` on uploads, fast level-1 gzip probed in <1ms for compressible
+ *  - Parallel reads directly from Android `ContentResolver`
+ *    `FileChannel` on uploads, level-1 gzip for compressible
  *    files, per-chunk retries, endpoint failover, and server-assisted resume.
  */
-class TurboTransferEngine(
-    private val bulkClient: OkHttpClient = TransferHttpClient.bulkClient,
+class TurboTransferEngine internal constructor(
+    private val bulkClient: OkHttpClient,
+    private val createLocalRoute: (OkHttpClient, String, String, String) -> LanTransfer,
 ) {
+    constructor(bulkClient: OkHttpClient = TransferHttpClient.bulkClient) :
+        this(bulkClient, { client, base, id, direction -> LanTransfer(client, base, id, direction) })
 
     companion object {
         const val MIN_CHUNK_BYTES = 256L * 1024L
@@ -238,6 +239,9 @@ class TurboTransferEngine(
             isUpload: Boolean = false,
         ): Long {
             if (!isParallel) return remaining
+            // Keep the first flight small enough that socket buffers cannot
+            // hide a slow uplink until several MiB are waiting for an ACK.
+            if (isUpload && allocatedCount < activeWorkers) return min(remaining, MIN_CHUNK_BYTES)
             val initialChunk = when {
                 totalSize <= 12L * 1024L * 1024L -> INITIAL_SMALL_CHUNK_BYTES
                 totalSize <= 32L * 1024L * 1024L -> 1024L * 1024L
@@ -259,7 +263,10 @@ class TurboTransferEngine(
             val targetSeconds = if (isUpload) 4.0 else 5.5
             val perWorkerBps = speedBps / max(1, activeWorkers)
             var target = roundToStep((perWorkerBps * targetSeconds).toLong(), MIN_CHUNK_BYTES)
-            target = target.coerceIn(minFloor, maxCeiling)
+            // Avoid multi-minute requests on narrow links. Bound the retry cost
+            // to about ten seconds per stream, retaining the usual floor on Wi-Fi.
+            val retryBudget = roundToStep((perWorkerBps * 10).toLong(), MIN_CHUNK_BYTES)
+            target = target.coerceIn(min(minFloor, retryBudget), maxCeiling)
             if (remaining <= target * activeWorkers) {
                 val split = roundToStep(ceil(remaining.toDouble() / max(1, activeWorkers)).toLong(), 64L * 1024L)
                 target = min(target, max(MIN_CHUNK_BYTES, split))
@@ -369,12 +376,13 @@ class TurboTransferEngine(
             )
         }
 
-        data class ChunkTask(val seq: Int, val start: Long, val length: Long)
+        val lan = createLocalRoute(bulkClient, routes.pick(), file.id, "download")
+        data class ChunkTask(val seq: Int, val start: Long, val length: Long, var saved: Long = 0)
 
         fun nextTask(): ChunkTask? = synchronized(cursorLock) {
             if (cursor >= size) return null
             val remaining = size - cursor
-            val len = computeAdaptiveChunkSize(
+            val requested = computeAdaptiveChunkSize(
                 remaining = remaining,
                 totalSize = size,
                 allocatedCount = allocatedSeq,
@@ -383,109 +391,125 @@ class TurboTransferEngine(
                 isParallel = isParallel,
                 isUpload = false,
             )
+            val len = lan.limitChunk(requested)
             val task = ChunkTask(seq = allocatedSeq++, start = cursor, length = len)
             cursor += len
             task
         }
 
         suspend fun fetchChunkOnce(task: ChunkTask, baseUrl: String, stageBuf: ByteArray) {
-            var chunkWritten = 0L
-            try {
-                val reqBuilder = Request.Builder().header("Cache-Control", "no-store")
-                if (task.seq > 0) reqBuilder.header("X-WaterDrop-No-Count", "1")
+            val offset = task.start + task.saved
+            val expected = task.length - task.saved
+            val builder = Request.Builder().header("Cache-Control", "no-store")
+            if (task.seq > 0 || task.saved > 0) builder.header("X-WaterDrop-No-Count", "1")
 
-                var response = if (useChunkEndpoint.get()) {
-                    val url = WaterDropApi.joinUrl(
-                        baseUrl,
-                        "api/files/${file.id}/chunk?offset=${task.start}&length=${task.length}",
-                    )
-                    bulkClient.newCall(reqBuilder.url(url).get().build()).execute()
-                } else {
-                    null
+            fun writeBlocks(res: okhttp3.Response) {
+                if (!res.isSuccessful) throw IOException("HTTP ${res.code}")
+                val announced = res.header("X-WaterDrop-Uncompressed-Length")?.toLongOrNull()
+                if (announced != null && announced != expected) throw IOException("Wrong chunk length")
+                val input = res.body?.byteStream() ?: throw IOException("Empty response body")
+                val buffer = ByteBuffer.wrap(stageBuf)
+                // On a narrow link, filling 256 KiB on each socket can take
+                // several seconds. Checkpoint more often until the link warms up.
+                val speed = speedTracker.getSpeed()
+                val blockBytes = when {
+                    task.seq == 0 || speed < 512 * 1024 -> 16 * 1024
+                    speed < 4 * 1024 * 1024 -> 64 * 1024
+                    else -> stageBuf.size
                 }
-
-                if (response != null && response.code == 404) {
-                    response.close()
-                    useChunkEndpoint.set(false)
-                    response = null
+                var staged = 0
+                while (true) {
+                    if (!coroutineContext.isActive) throw CancellationException("Download cancelled")
+                    val read = input.read(stageBuf, staged, blockBytes - staged)
+                    if (read < 0) break
+                    staged += read
+                    if (task.saved + staged > task.length) throw IOException("Oversized chunk")
+                    if (staged < blockBytes && task.saved + staged < task.length) continue
+                    // Validate framing (including the gzip trailer) before committing
+                    // the last block. A retry always has a non-empty suffix.
+                    if (task.saved + staged == task.length && input.read() != -1) throw IOException("Oversized chunk")
+                    buffer.clear()
+                    buffer.limit(staged)
+                    while (buffer.hasRemaining()) {
+                        val n = channel.write(buffer, task.start + task.saved)
+                        if (n <= 0) throw IOException("Short disk write")
+                        task.saved += n
+                        downloadedBytes.addAndGet(n.toLong())
+                    }
+                    staged = 0
+                    emit()
+                    if (task.saved == task.length) break
                 }
+                if (task.saved != task.length) throw IOException("Truncated chunk")
+            }
 
-                if (response == null) {
-                    val rangeUrl = WaterDropApi.joinUrl(baseUrl, "api/files/${file.id}/download")
-                    val rangeReq = Request.Builder()
-                        .url(rangeUrl)
-                        .header("Cache-Control", "no-store")
-                        .header("Range", "bytes=${task.start}-${task.start + task.length - 1}")
-                        .apply { if (task.seq > 0) header("X-WaterDrop-No-Count", "1") }
-                        .get()
-                        .build()
-                    response = bulkClient.newCall(rangeReq).execute()
+            fun save(res: okhttp3.Response) {
+                val gzip = res.header("X-WaterDrop-Compressed") == "1" ||
+                    res.networkResponse?.header("Content-Encoding").equals("gzip", ignoreCase = true)
+                if (gzip) compressedFlag.set(true)
+                val before = task.saved
+                try {
+                    writeBlocks(res)
+                } catch (error: IOException) {
+                    // Gzip validates the whole response at EOF. Keep a previously
+                    // saved raw prefix, but never trust part of a failed gzip frame.
+                    if (gzip) {
+                        downloadedBytes.addAndGet(before - task.saved)
+                        task.saved = before
+                        emit(force = true)
+                    }
+                    throw error
                 }
+            }
 
-                response.use { res ->
-                    if (!res.isSuccessful && res.code != 206) {
-                        throw IOException("HTTP ${res.code}")
-                    }
-                    if (res.header("X-WaterDrop-Compressed") == "1") {
-                        compressedFlag.set(true)
-                    }
-                    val bodyStream = res.body?.byteStream() ?: throw IOException("Empty response body")
-                    var writePos = task.start
-                    var staged = 0
-
-                    fun flushStage() {
-                        if (staged <= 0) return
-                        val bb = ByteBuffer.wrap(stageBuf, 0, staged)
-                        while (bb.hasRemaining()) {
-                            val w = channel.write(bb, writePos)
-                            if (w <= 0) throw IOException("Short disk write")
-                            writePos += w
-                        }
-                        staged = 0
-                    }
-
-                    while (true) {
-                        if (!coroutineContext.isActive) throw CancellationException("Download cancelled")
-                        val read = bodyStream.read(stageBuf, staged, stageBuf.size - staged)
-                        if (read == -1) break
-                        if (read > 0) {
-                            staged += read
-                            chunkWritten += read
-                            downloadedBytes.addAndGet(read.toLong())
-                            emit()
-                            if (staged >= stageBuf.size) {
-                                flushStage()
-                            }
-                        }
-                    }
-                    flushStage()
-                    if (chunkWritten != task.length) {
-                        throw IOException("Chunk mismatch: expected ${task.length}, got $chunkWritten")
-                    }
+            if (useChunkEndpoint.get()) {
+                val url = WaterDropApi.joinUrl(baseUrl, "api/files/${file.id}/chunk?offset=$offset&length=$expected")
+                var missing = false
+                lan.execute(builder.url(url).build(), expected) { response ->
+                    if (response.code == 404) missing = true else save(response)
                 }
-            } catch (err: Throwable) {
-                if (chunkWritten > 0L) {
-                    downloadedBytes.addAndGet(-chunkWritten)
-                    emit(force = true)
-                }
-                throw err
+                if (!missing) return
+                useChunkEndpoint.set(false)
+            }
+            // Older shelves may only support HTTP ranges. Never write an ignored
+            // Range response over neighboring chunks.
+            val range = builder.url(WaterDropApi.joinUrl(baseUrl, "api/files/${file.id}/download"))
+                .header("Range", "bytes=$offset-${offset + expected - 1}").build()
+            bulkClient.newCall(range).execute().use { res ->
+                if (res.code == 206) {
+                    if (res.header("Content-Range") != "bytes $offset-${offset + expected - 1}/$size") {
+                        throw IOException("Wrong range")
+                    }
+                } else if (offset != 0L || expected != size) throw IOException("Range ignored")
+                save(res)
             }
         }
 
         emit(force = true)
 
         coroutineScope {
-            val workerJobs = mutableListOf<Job>()
+            val discovery = if (size >= 16L * 1024 * 1024) {
+                launch(Dispatchers.IO) { lan.maintain() }
+            } else null
             val spawnLock = Any()
 
             fun spawnWorker() {
                 val nowActive = activeWorkers.incrementAndGet()
                 peakWorkers.accumulateAndGet(nowActive, ::max)
-                val job = launch(Dispatchers.IO) {
+                launch(Dispatchers.IO) {
+                    var retired = false
                     val stageBuf = ByteArray(WRITE_COALESCE_BYTES)
                     try {
                         while (isActive) {
-                            if (activeWorkers.get() > concurrency.targetWorkers()) break
+                            // Reserve retirement atomically so a simultaneous drop in
+                            // concurrency cannot retire every worker.
+                            synchronized(spawnLock) {
+                                if (activeWorkers.get() > concurrency.targetWorkers()) {
+                                    activeWorkers.decrementAndGet()
+                                    retired = true
+                                }
+                            }
+                            if (retired) break
                             val task = nextTask() ?: break
                             var lastError: Throwable? = null
                             var ok = false
@@ -507,6 +531,10 @@ class TurboTransferEngine(
                                     throw ce
                                 } catch (err: Throwable) {
                                     lastError = err
+                                    if (err is LanTransfer.LanFailure) {
+                                        err.awaitProbe()
+                                        continue
+                                    }
                                     routes.reportFailure(ep)
                                     concurrency.onChunkError(totalBytes = downloadedBytes.get())
                                     if (attempt < RETRY_DELAYS_MS.size) {
@@ -517,24 +545,17 @@ class TurboTransferEngine(
                             if (!ok) throw lastError ?: IOException("Chunk download failed")
                         }
                     } finally {
-                        activeWorkers.decrementAndGet()
+                        if (!retired && activeWorkers.decrementAndGet() == 0) discovery?.cancel()
                     }
                 }
-                synchronized(workerJobs) { workerJobs.add(job) }
             }
 
             synchronized(spawnLock) {
                 for (i in 0 until initialWorkers) spawnWorker()
             }
-            var idx = 0
-            while (true) {
-                val nextJob = synchronized(workerJobs) {
-                    if (idx < workerJobs.size) workerJobs[idx++] else null
-                } ?: break
-                nextJob.join()
-            }
         }
 
+        if (downloadedBytes.get() != size) throw IOException("Incomplete download")
         emit(force = true)
         Pair(compressedFlag.get(), peakWorkers.get())
     }
@@ -920,33 +941,27 @@ class TurboTransferEngine(
             )
         }
 
-        // Check server resume status when retrying an interrupted upload.
+        val routes = EndpointSelector(endpoints)
         var missingRanges = listOf(0L to totalSize)
         var initialCompleted = 0L
         if (resume) {
-            val status = runCatching { fetchUploadStatus(endpoints.first(), uploadId) }.getOrNull()
-            if (status != null) {
-                if (status.optBoolean("deleted", false)) {
-                    return@withContext UploadResult(deleted = true)
-                }
-                if (status.optBoolean("completed", false)) {
-                    onProgress(TransferProgressEvent(totalSize, totalSize, 0.0, 0L, 1, false))
-                    return@withContext UploadResult()
-                }
-                if (status.optBoolean("exists", false)) {
-                    val rec = status.optJSONArray("received")
-                    if (rec != null && rec.length() > 0) {
-                        val (gaps, done) = computeMissingRanges(totalSize, rec)
-                        missingRanges = gaps
-                        initialCompleted = done
-                    }
-                }
+            // Recomputing adaptive chunk boundaries without the acknowledged
+            // ranges could overlap data already present on the PC.
+            val status = uploadStatus(routes, uploadId)
+            if (status.optBoolean("deleted")) return@withContext UploadResult(deleted = true)
+            if (status.optBoolean("completed")) {
+                onProgress(TransferProgressEvent(totalSize, totalSize, 0.0, 0L, 1, false))
+                return@withContext UploadResult()
+            }
+            if (status.getBoolean("exists")) {
+                if (status.optLong("totalSize") != totalSize) throw IOException("Upload size changed")
+                val (gaps, done) = computeMissingRanges(totalSize, status.getJSONArray("received"))
+                missingRanges = gaps
+                initialCompleted = done
             }
         }
 
         val enableCompression = probeChannelCompressible(channel, totalSize, displayName, resolvedMime)
-
-        val routes = EndpointSelector(endpoints)
         val routeCap = if (isServeRoute(routes.pick())) MAX_SERVE_WORKERS else MAX_WORKERS
         val maxWorkers = when {
             totalSize < 4L * 1024L * 1024L -> min(4, routeCap)
@@ -961,10 +976,12 @@ class TurboTransferEngine(
         val speedTracker = SpeedTracker()
         val concurrency = AdaptiveConcurrency(initialWorkers, maxWorkers)
         val completedBytes = AtomicLong(initialCompleted)
+        val acknowledgedPerStream = AtomicLong(0)
         val inFlight = ConcurrentHashMap<Int, Long>()
         val compressedAny = AtomicBoolean(false)
         val deletedFlag = AtomicBoolean(false)
-        val finishedElsewhere = AtomicBoolean(false)
+        val confirmed = AtomicBoolean(false)
+        val refreshPlan = AtomicBoolean(false)
         val activeWorkers = AtomicInteger(0)
         val peakWorkers = AtomicInteger(initialWorkers)
         val lastEmitAt = AtomicLong(0L)
@@ -1004,6 +1021,7 @@ class TurboTransferEngine(
             )
         }
 
+        val lan = createLocalRoute(bulkClient, routes.pick(), uploadId, "upload")
         data class UploadChunkTask(val id: Int, val start: Long, val length: Long)
 
         fun hasRemainingRanges(): Boolean = synchronized(rangeLock) {
@@ -1015,22 +1033,27 @@ class TurboTransferEngine(
         }
 
         fun nextTask(): UploadChunkTask? = synchronized(rangeLock) {
-            if (deletedFlag.get() || finishedElsewhere.get()) return null
+            if (deletedFlag.get() || confirmed.get() || refreshPlan.get()) return null
             while (rangeIdx < missingRanges.size && rangeCursor >= missingRanges[rangeIdx].second) {
                 rangeIdx += 1
                 if (rangeIdx < missingRanges.size) rangeCursor = missingRanges[rangeIdx].first
             }
             if (rangeIdx >= missingRanges.size) return null
             val remainingInRange = missingRanges[rangeIdx].second - rangeCursor
-            val len = computeAdaptiveChunkSize(
+            val requested = computeAdaptiveChunkSize(
                 remaining = remainingInRange,
                 totalSize = initialRemaining,
                 allocatedCount = allocatedId,
                 activeWorkers = max(1, activeWorkers.get()),
-                speedBps = speedTracker.getSpeed(),
+                // Bytes queued in OkHttp can run far ahead of a narrow link.
+                speedBps = acknowledgedPerStream.get().takeIf { it > 0 }?.let {
+                    it.toDouble() * max(1, activeWorkers.get())
+                } ?: speedTracker.getSpeed(),
                 isParallel = true,
                 isUpload = true,
             )
+            // Gzip needs the input and output in memory, unlike a binary stream.
+            val len = lan.limitChunk(if (enableCompression) min(requested, 1024L * 1024) else requested)
             val task = UploadChunkTask(id = allocatedId++, start = rangeCursor, length = len)
             rangeCursor += len
             task
@@ -1077,9 +1100,11 @@ class TurboTransferEngine(
                     override fun writeTo(sink: BufferedSink) {
                         var readPos = task.start
                         var sent = 0L
+                        val bb = ByteBuffer.wrap(readBuf)
                         while (sent < task.length) {
                             val toRead = min(readBuf.size.toLong(), task.length - sent).toInt()
-                            val bb = ByteBuffer.wrap(readBuf, 0, toRead)
+                            bb.clear()
+                            bb.limit(toRead)
                             val n = channel.read(bb, readPos)
                             if (n <= 0) throw IOException("Unexpected EOF reading upload chunk")
                             sink.write(readBuf, 0, n)
@@ -1108,32 +1133,47 @@ class TurboTransferEngine(
                 }
                 .post(body)
 
-            bulkClient.newCall(reqBuilder.build()).execute().use { res ->
+            lan.execute(reqBuilder.build(), task.length) { res ->
+                if (res.code == 409) {
+                    refreshPlan.set(true)
+                    return@execute
+                }
                 val text = res.body?.string().orEmpty()
                 if (!res.isSuccessful) throw IOException("HTTP ${res.code}")
                 val json = runCatching { JSONObject(text) }.getOrNull()
                 if (json?.optBoolean("deleted", false) == true) {
                     deletedFlag.set(true)
-                } else if (json?.optBoolean("duplicate", false) == true) {
-                    finishedElsewhere.set(true)
+                } else if (json?.optJSONArray("files")?.optJSONObject(0)?.optString("id") == uploadId) {
+                    confirmed.set(true)
                 }
             }
         }
 
         emit(force = true)
 
-        coroutineScope {
-            val workerJobs = mutableListOf<Job>()
+        suspend fun sendRanges() = coroutineScope {
+            val discovery = if (initialRemaining >= 16L * 1024 * 1024) {
+                launch(Dispatchers.IO) { lan.maintain() }
+            } else null
             val spawnLock = Any()
 
             fun spawnWorker() {
                 val nowActive = activeWorkers.incrementAndGet()
                 peakWorkers.accumulateAndGet(nowActive, ::max)
-                val job = launch(Dispatchers.IO) {
+                launch(Dispatchers.IO) {
+                    var retired = false
                     val readBuf = ByteArray(STREAM_BUFFER_BYTES)
                     try {
                         while (isActive) {
-                            if (activeWorkers.get() > concurrency.targetWorkers()) break
+                            // Reserve retirement atomically so a simultaneous drop in
+                            // concurrency cannot retire every worker.
+                            synchronized(spawnLock) {
+                                if (activeWorkers.get() > concurrency.targetWorkers()) {
+                                    activeWorkers.decrementAndGet()
+                                    retired = true
+                                }
+                            }
+                            if (retired) break
                             val task = nextTask() ?: break
                             var lastError: Throwable? = null
                             var ok = false
@@ -1141,13 +1181,23 @@ class TurboTransferEngine(
                                 if (!isActive) throw CancellationException("Cancelled")
                                 val ep = routes.pick()
                                 try {
+                                    val startedAt = System.nanoTime()
                                     sendChunkOnce(task, ep, readBuf)
+                                    if (refreshPlan.get()) {
+                                        inFlight.remove(task.id)
+                                        return@launch
+                                    }
+                                    val elapsed = max(1L, System.nanoTime() - startedAt)
+                                    val rate = task.length * 1_000_000_000L / elapsed
+                                    acknowledgedPerStream.updateAndGet { previous ->
+                                        if (previous == 0L || rate < previous) rate else (previous * 3 + rate) / 4
+                                    }
                                     routes.reportSuccess(ep)
                                     inFlight.remove(task.id)
                                     completedBytes.addAndGet(task.length)
                                     emit()
                                     ok = true
-                                    val desired = concurrency.onChunkComplete(currentLoaded())
+                                    val desired = concurrency.onChunkComplete(completedBytes.get() - initialCompleted)
                                     synchronized(spawnLock) {
                                         while (activeWorkers.get() < desired && hasRemainingRanges()) {
                                             spawnWorker()
@@ -1161,8 +1211,12 @@ class TurboTransferEngine(
                                     inFlight.remove(task.id)
                                     emit(force = true)
                                     lastError = err
+                                    if (err is LanTransfer.LanFailure) {
+                                        err.awaitProbe()
+                                        continue
+                                    }
                                     routes.reportFailure(ep)
-                                    concurrency.onChunkError(totalBytes = currentLoaded())
+                                    concurrency.onChunkError(totalBytes = completedBytes.get() - initialCompleted)
                                     if (attempt < RETRY_DELAYS_MS.size) {
                                         delay(RETRY_DELAYS_MS[attempt])
                                     }
@@ -1171,24 +1225,49 @@ class TurboTransferEngine(
                             if (!ok) throw lastError ?: IOException("Chunk upload failed")
                         }
                     } finally {
-                        activeWorkers.decrementAndGet()
+                        if (!retired && activeWorkers.decrementAndGet() == 0) discovery?.cancel()
                     }
                 }
-                synchronized(workerJobs) { workerJobs.add(job) }
             }
 
             synchronized(spawnLock) {
                 for (i in 0 until initialWorkers) spawnWorker()
             }
-            var idx = 0
-            while (true) {
-                val nextJob = synchronized(workerJobs) {
-                    if (idx < workerJobs.size) workerJobs[idx++] else null
-                } ?: break
-                nextJob.join()
-            }
         }
 
+        var round = 0
+        while (true) {
+            sendRanges()
+            if (!refreshPlan.get() || confirmed.get() || deletedFlag.get()) break
+            // Another attempt may have committed a different boundary. Wait
+            // for our current writers before obtaining the replacement plan.
+            if (round >= RETRY_DELAYS_MS.size) throw IOException("Conflicting upload ranges")
+            delay(RETRY_DELAYS_MS[round++])
+            val status = uploadStatus(routes, uploadId)
+            if (status.optBoolean("deleted")) return@withContext UploadResult(deleted = true)
+            if (status.optBoolean("completed")) {
+                confirmed.set(true)
+                break
+            }
+            if (!status.getBoolean("exists") || status.optLong("totalSize") != totalSize) {
+                throw IOException("Upload session changed")
+            }
+            val (gaps, done) = computeMissingRanges(totalSize, status.getJSONArray("received"))
+            missingRanges = gaps
+            initialCompleted = done
+            completedBytes.set(done)
+            rangeIdx = 0
+            rangeCursor = gaps.firstOrNull()?.first ?: totalSize
+            refreshPlan.set(false)
+        }
+
+        if (!deletedFlag.get() && !confirmed.get()) {
+            // A sequence of partial acknowledgments (e.g. after a PC restart)
+            // does not mean that the file has been committed.
+            val status = uploadStatus(routes, uploadId, requireCommit = true)
+            deletedFlag.set(status.optBoolean("deleted"))
+        }
+        if (!deletedFlag.get()) completedBytes.set(totalSize)
         emit(force = true)
         UploadResult(
             deleted = deletedFlag.get(),
@@ -1312,15 +1391,38 @@ class TurboTransferEngine(
         return out
     }
 
-    private fun fetchUploadStatus(baseUrl: String, id: String): JSONObject? {
-        val req = Request.Builder()
-            .url(WaterDropApi.joinUrl(baseUrl, "api/uploads/$id/status"))
-            .header("Cache-Control", "no-store")
-            .get()
-            .build()
-        return bulkClient.newCall(req).execute().use { res ->
-            if (!res.isSuccessful) null else JSONObject(res.body?.string().orEmpty())
+    private suspend fun uploadStatus(
+        routes: EndpointSelector,
+        id: String,
+        requireCommit: Boolean = false,
+    ): JSONObject {
+        var error: Exception? = null
+        var attempt = 0
+        var retries = RETRY_DELAYS_MS.size
+        while (attempt <= retries) {
+            if (attempt > 0) delay(RETRY_DELAYS_MS.getOrElse(attempt - 1) { 3000L })
+            attempt++
+            val endpoint = routes.pick()
+            val req = Request.Builder()
+                .url(WaterDropApi.joinUrl(endpoint, "api/uploads/$id/status"))
+                .header("Cache-Control", "no-store").build()
+            val status = try {
+                bulkClient.newCall(req).execute().use { res ->
+                    if (!res.isSuccessful) throw IOException("Upload status HTTP ${res.code}")
+                    JSONObject(res.body?.string().orEmpty())
+                }
+            } catch (e: IOException) {
+                error = e
+                routes.reportFailure(endpoint)
+                continue
+            }
+            routes.reportSuccess(endpoint)
+            if (status.optBoolean("completed") || status.optBoolean("deleted")) return status
+            if (status.optBoolean("finalizing")) {
+                retries = RETRY_DELAYS_MS.size + 10
+            } else if (!requireCommit && status.has("exists")) return status
         }
+        throw IOException("Could not confirm upload status. Retry to resume.", error)
     }
 
     private fun computeMissingRanges(
@@ -1329,12 +1431,11 @@ class TurboTransferEngine(
     ): Pair<List<Pair<Long, Long>>, Long> {
         val intervals = mutableListOf<Pair<Long, Long>>()
         for (i in 0 until received.length()) {
-            val pair = received.optJSONArray(i) ?: continue
-            val s = pair.optLong(0, -1L)
-            val len = pair.optLong(1, 0L)
-            if (s >= 0L && len > 0L) {
-                intervals.add(s.coerceIn(0L, totalSize) to (s + len).coerceIn(0L, totalSize))
-            }
+            val pair = received.getJSONArray(i)
+            val s = pair.getLong(0)
+            val len = pair.getLong(1)
+            if (s < 0 || len <= 0 || len > totalSize - s) throw IOException("Invalid upload range")
+            intervals.add(s to (s + len))
         }
         if (intervals.isEmpty()) return listOf(0L to totalSize) to 0L
         intervals.sortBy { it.first }

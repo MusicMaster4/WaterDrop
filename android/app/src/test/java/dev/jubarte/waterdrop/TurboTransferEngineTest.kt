@@ -23,6 +23,131 @@ import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
 
 class TurboTransferEngineTest {
+    private fun receipt(request: RecordedRequest) = MockResponse().setResponseCode(201)
+        .setBody("""{"files":[{"id":"${request.getHeader("X-WaterDrop-Upload-Id")}"}]}""")
+
+
+    @Test
+    fun conflictingRangesRefreshThePlanBeforeSendingAgain() = runTest {
+        val server = MockWebServer()
+        val id = "44444444-4444-4444-8444-444444444444"
+        val offsets = java.util.concurrent.ConcurrentLinkedQueue<Long>()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.method == "GET") {
+                    return MockResponse().setBody("""{"exists":true,"totalSize":524288,"received":[[0,393216]]}""")
+                }
+                val start = request.getHeader("X-WaterDrop-Chunk-Offset")!!.toLong()
+                offsets.add(start)
+                return if (start == 393216L) receipt(request) else MockResponse().setResponseCode(409)
+            }
+        }
+        server.start()
+        val file = File.createTempFile("conflict", ".mp4")
+        try {
+            file.writeBytes(ByteArray(524288))
+            TurboTransferEngine().uploadFile(id, file, "test.mp4", "video/mp4", null,
+                listOf(server.url("/drop/").toString())) {}
+            assertEquals(393216L, offsets.last())
+            assertTrue(offsets.size in 2..3)
+        } finally {
+            server.shutdown()
+            file.delete()
+        }
+    }
+
+    @Test
+    fun failedGzipTrailerDiscardsUnverifiedBlocksBeforeRetry() = runTest {
+        val raw = ByteArray(5 * 1024 * 1024) { 42 }
+        val corrupt = ByteArrayOutputStream().apply {
+            GZIPOutputStream(this).use { it.write(ByteArray(512 * 1024) { 13 }) }
+        }.toByteArray().also { it[it.size - 8] = (it[it.size - 8].toInt() xor 1).toByte() }
+        val first = java.util.concurrent.atomic.AtomicBoolean(true)
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val url = request.requestUrl!!
+                val offset = url.queryParameter("offset")!!.toInt()
+                val length = url.queryParameter("length")!!.toInt()
+                if (offset == 0 && first.getAndSet(false)) {
+                    return MockResponse().addHeader("Content-Encoding", "gzip")
+                        .setBody(Buffer().write(corrupt))
+                }
+                return MockResponse().setBody(Buffer().write(raw, offset, length))
+            }
+        }
+        server.start()
+        val file = ShelfFile("11111111-1111-4111-8111-111111111111", "file", "example.txt",
+            "text/plain", raw.size.toLong(), sha256(raw), 0, Long.MAX_VALUE, 0)
+        val dest = File.createTempFile("gzip", ".txt")
+        try {
+            TurboTransferEngine().downloadToFile(file, listOf(server.url("/drop/").toString()), dest) {}
+            assertArrayEquals(raw, dest.readBytes())
+        } finally {
+            server.shutdown()
+            dest.delete()
+        }
+    }
+
+    @Test
+    fun interruptedUploadWaitsForCommitWithoutReplayingAcknowledgedRanges() = runTest {
+        val server = MockWebServer()
+        val size = 1024 * 1024
+        val id = "22222222-2222-4222-8222-222222222222"
+        server.enqueue(MockResponse().setResponseCode(503))
+        server.enqueue(MockResponse().setBody(
+            """{"exists":true,"totalSize":$size,"received":[[0,786432]]}""",
+        ))
+        server.enqueue(MockResponse().setBody("""{"ok":true}"""))
+        server.enqueue(MockResponse().setBody("""{"exists":true,"finalizing":true}"""))
+        server.enqueue(MockResponse().setBody("""{"exists":false,"completed":true}"""))
+        server.start()
+        val source = File.createTempFile("resume", ".mp4")
+        try {
+            source.writeBytes(ByteArray(size))
+            val result = TurboTransferEngine().uploadFile(id, source, "clip.mp4", "video/mp4", null,
+                listOf(server.url("/drop/").toString()), resume = true) {}
+            assertTrue(!result.deleted)
+            assertEquals(5, server.requestCount)
+            assertEquals("GET", server.takeRequest().method)
+            assertEquals("GET", server.takeRequest().method)
+            assertEquals("786432", server.takeRequest().getHeader("X-WaterDrop-Chunk-Offset"))
+            assertEquals("GET", server.takeRequest().method)
+            assertEquals("GET", server.takeRequest().method)
+        } finally {
+            server.shutdown()
+            source.delete()
+        }
+    }
+
+    @Test
+    fun retryOnlyFetchesTheMissingSuffixOfATruncatedChunk() = runTest {
+        val raw = ByteArray(5 * 1024 * 1024).also { Random(7).nextBytes(it) }
+        val requests = ConcurrentHashMap<Int, Int>()
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val url = request.requestUrl!!
+                val start = url.queryParameter("offset")!!.toInt()
+                val len = url.queryParameter("length")!!.toInt()
+                val first = requests.put(start, len) == null && start == 0
+                val count = if (first) 48 * 1024 + 17 else len
+                return MockResponse().setBody(Buffer().write(raw, start, count))
+            }
+        }
+        server.start()
+        val file = ShelfFile("11111111-1111-4111-8111-111111111111", "file", "movie.mp4",
+            "video/mp4", raw.size.toLong(), sha256(raw), 0, Long.MAX_VALUE, 0)
+        val dest = File.createTempFile("partial", ".mp4")
+        try {
+            TurboTransferEngine().downloadToFile(file, listOf(server.url("/drop/").toString()), dest) {}
+            assertArrayEquals(raw, dest.readBytes())
+            assertEquals(512 * 1024 - 48 * 1024, requests[48 * 1024])
+        } finally {
+            server.shutdown()
+            dest.delete()
+        }
+    }
 
     @Test
     fun parallelDiskStreamingDownloadMatchesBytesExactlyWithGzip() = runTest {
@@ -98,6 +223,7 @@ class TurboTransferEngineTest {
                     bodyBytes
                 }
                 receivedChunks[offset] = decoded
+                if (receivedChunks.values.sumOf { it.size } == raw.size) return receipt(request)
                 return MockResponse()
                     .setResponseCode(200)
                     .setBody("""{"ok":true}""")
@@ -157,6 +283,7 @@ class TurboTransferEngineTest {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 val offset = request.getHeader("X-WaterDrop-Chunk-Offset")?.toInt() ?: 0
                 receivedChunks[offset] = request.body.readByteArray()
+                if (receivedChunks.values.sumOf { it.size } == raw.size) return receipt(request)
                 return MockResponse().setResponseCode(200).setBody("""{"ok":true}""")
             }
         }

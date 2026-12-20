@@ -17,6 +17,7 @@ const pkg = require("../../package.json");
 const tailscale = require("../main/tailscale");
 const { createShares, validLimit } = require("./shares");
 const { detectLink, videoFile, webLink } = require("./content");
+const { LanTransfers, isPrivateV4 } = require("./lanTransfer");
 const { frameCache } = require("./frames");
 
 const streamPipeline = promisify(pipeline);
@@ -324,10 +325,19 @@ class FileStore extends EventEmitter {
     if (Number.isInteger(crc32)) entry.crc32 = crc32 >>> 0;
     if (folder) entry.folderId = folder.id;
     this.files.push(entry);
+    try {
+      await this.saveFiles();
+    } catch (err) {
+      // A failed metadata commit must not look like a completed upload to
+      // the next status check or retry with this ID.
+      const index = this.files.indexOf(entry);
+      if (index !== -1) this.files.splice(index, 1);
+      await removeIfExists(finalPath);
+      throw err;
+    }
     // The finished file carries the same id as its placeholder, so the single
     // "upload" broadcast swaps shimmer for the real card everywhere at once.
     this.clearPendingUpload(id);
-    await this.saveFiles();
     this.notifyFilesChanged("upload");
     return toPublicFile(entry, this);
   }
@@ -436,14 +446,15 @@ class FileStore extends EventEmitter {
   getUploadSessionStatus(id) {
     if (!isValidFileId(id)) return { exists: false };
     if (this.isDeletedUpload(id)) return { deleted: true, exists: false };
+    const session = this.uploadSessions.get(id);
     const existing = this.get(id);
-    if (existing) {
+    if (existing && !session?.finalizing) {
       return { completed: true, exists: false, file: toPublicFile(existing, this) };
     }
-    const session = this.uploadSessions.get(id);
     if (!session || session.aborted) return { exists: false };
     return {
       exists: true,
+      finalizing: Boolean(session.finalizing),
       totalSize: session.totalSize,
       receivedBytes: session.receivedBytes,
       received: Array.from(session.received.entries()),
@@ -464,9 +475,10 @@ class FileStore extends EventEmitter {
       handle: null,
       received: new Map(), // offset -> bytes, so retried chunks aren't double-counted
       receivedBytes: 0,
-      inFlightChunks: new Map(), // token -> live bytes written so far for remote progress
-      activeWrites: 0,
-      writeWaiters: [],
+      liveBytes: 0,
+      lastRefresh: Date.now(),
+      covered: [], // Sorted, merged committed ranges. Usually just one contiguous prefix.
+      writing: new Map(), // offset -> { length, done } for concurrent requests
       hash: crypto.createHash("sha256"),
       crc32: 0,
       hashedOffset: 0,
@@ -474,7 +486,7 @@ class FileStore extends EventEmitter {
       hashCacheBytes: 0,
       hashChain: Promise.resolve(),
       aborted: false,
-      finalizing: false,
+      finalizing: null, // Shared commit promise for retries of the last chunk
       timer: null,
       ready: null,
     };
@@ -501,57 +513,68 @@ class FileStore extends EventEmitter {
   async writeUploadChunk({ id, name, mimeType, folderId, totalSize, offset, length, encoding = "", req }) {
     const session = this.getOrCreateUploadSession({ id, name, totalSize, mimeType, folderId });
     await session.ready;
-    if (session.aborted || !session.handle) {
+    if (session.totalSize !== totalSize || session.folderId !== (folderId || "")) {
+      req.resume();
+      throw new Error("Upload session metadata mismatch");
+    }
+    if (session.aborted) {
       req.resume();
       const err = new Error("Upload session aborted");
       err.code = "UPLOAD_ABORTED";
       throw err;
     }
     // Idempotent retry of an already committed chunk — drain without rewriting.
-    if (session.received.get(offset) === length) {
-      await drainReadable(req);
+    const active = session.writing.get(offset);
+    if (session.received.get(offset) === length || active?.length === length) {
+      // Only the original request may write, hash and account for these bytes.
+      await Promise.all([drainReadable(req), active?.done.catch(() => {})]);
+      if (session.received.get(offset) !== length) throw new Error("Original chunk failed");
       return session;
     }
 
-    const token = Symbol("chunk");
-    session.activeWrites += 1;
-    session.inFlightChunks.set(token, 0);
-    const reportLiveProgress = () => {
-      let inFlightTotal = 0;
-      for (const n of session.inFlightChunks.values()) inFlightTotal += n;
-      this.updatePendingProgress(id, session.receivedBytes + inFlightTotal, session.totalSize);
+    const end = offset + length;
+    if (overlapsUploadRange(session, offset, end)) {
+      req.resume();
+      const err = new Error("Overlapping upload chunk");
+      err.code = "UPLOAD_CONFLICT";
+      throw err;
+    }
+    let live = 0;
+    const reportLiveProgress = (bytes) => {
+      // Expire only idle sessions. A large video on a slow link can easily
+      // outlive the one-hour guard even while it is actively transferring.
+      if (bytes > 0 && !session.aborted && !session.finalizing && Date.now() - session.lastRefresh > 30_000) {
+        session.lastRefresh = Date.now();
+        session.timer.refresh();
+        this.pendingUploads.get(id)?.timer.refresh();
+      }
+      session.liveBytes += bytes - live;
+      live = bytes;
+      this.updatePendingProgress(id, session.receivedBytes + session.liveBytes, session.totalSize);
     };
 
     try {
-      const written = await writeRequestToHandle({
+      const done = writeRequestToHandle({
         session,
         offset,
         expectedLength: length,
         encoding,
         req,
-        onBytes: (chunkBytes) => {
-          session.inFlightChunks.set(token, chunkBytes);
-          reportLiveProgress();
-        },
+        onBytes: reportLiveProgress,
       });
+      session.writing.set(offset, { length, done });
+      const written = await done;
       if (written !== length) {
         throw new Error(`Chunk length mismatch (expected ${length}, wrote ${written})`);
       }
-      if (!session.received.has(offset)) {
-        session.received.set(offset, written);
-        session.receivedBytes += written;
-        scheduleSessionIncrementalHash(session);
-      }
-      session.inFlightChunks.delete(token);
-      reportLiveProgress();
+      addCommittedRange(session.covered, offset, end);
+      session.received.set(offset, written);
+      session.receivedBytes += written;
+      scheduleSessionIncrementalHash(session);
       return session;
     } finally {
-      session.inFlightChunks.delete(token);
-      session.activeWrites -= 1;
-      if (session.activeWrites === 0 && session.writeWaiters.length) {
-        const waiters = session.writeWaiters.splice(0, session.writeWaiters.length);
-        waiters.forEach((resolve) => resolve());
-      }
+      reportLiveProgress(0);
+      session.writing.delete(offset);
     }
   }
 
@@ -559,7 +582,6 @@ class FileStore extends EventEmitter {
     const session = this.uploadSessions.get(id);
     if (!session) return null;
     clearTimeout(session.timer);
-    this.uploadSessions.delete(id);
     await waitForSessionWrites(session);
     scheduleSessionIncrementalHash(session);
     try {
@@ -1005,9 +1027,10 @@ class FileStore extends EventEmitter {
   }
 }
 
-async function createDropServer({ dataDir, defaultDownloadDir, rendererDir, port = DEFAULT_PORT, renderFrames, connectTunnel }) {
+async function createDropServer({ dataDir, defaultDownloadDir, rendererDir, port = DEFAULT_PORT, renderFrames, connectTunnel, bindHost = "0.0.0.0" }) {
   const store = new FileStore({ dataDir, defaultDownloadDir });
   await store.init();
+  store.lanTransfers = new LanTransfers();
   store.frames = frameCache(renderFrames);
   store.shares = createShares(store, connectTunnel);
   const eventClients = new Set();
@@ -1059,7 +1082,7 @@ async function createDropServer({ dataDir, defaultDownloadDir, rendererDir, port
   const server = http.createServer({ highWaterMark: SERVER_SOCKET_HIGH_WATER_MARK }, requestListener);
   configureServerSockets(server, "connection");
 
-  actualPort = await listenWithFallback(server, port);
+  actualPort = await listenWithFallback(server, port, bindHost);
   const cleanupTimer = setInterval(() => {
     store.cleanupExpired().catch((err) => console.error("Cleanup failed", err));
   }, 60 * 60 * 1000);
@@ -1074,6 +1097,7 @@ async function createDropServer({ dataDir, defaultDownloadDir, rendererDir, port
       for (const secure of httpsServers) {
         secure.setSecureContext({ cert, key });
       }
+      store.lanTransfers.configure(cert, actualHttpsPorts[0]);
       return actualHttpsPorts[0] || null;
     }
     const targetCount = Math.max(1, Math.min(4, Number(poolSize) || HTTPS_DIRECT_POOL_SIZE));
@@ -1087,7 +1111,7 @@ async function createDropServer({ dataDir, defaultDownloadDir, rendererDir, port
           requestListener
         );
         configureServerSockets(secure, "secureConnection");
-        const boundPort = await listenWithFallback(secure, nextPreferred);
+        const boundPort = await listenWithFallback(secure, nextPreferred, bindHost);
         startedServers.push(secure);
         startedPorts.push(boundPort);
         nextPreferred = boundPort + 1;
@@ -1096,6 +1120,7 @@ async function createDropServer({ dataDir, defaultDownloadDir, rendererDir, port
       if (!startedServers.length) throw err;
       // If at least one direct HTTPS listener came up, keep it usable.
     }
+    store.lanTransfers.configure(cert, startedPorts[0]);
     httpsServers = startedServers;
     actualHttpsPorts = startedPorts;
     store.notifyNetworkChanged("https-ready");
@@ -1138,7 +1163,13 @@ async function createDropServer({ dataDir, defaultDownloadDir, rendererDir, port
 }
 
 async function handleRequest({ req, res, store, rendererDir, getPort, getHttpsPort, getHttpsPorts, eventClients }) {
-  if (!isAllowedRemote(req.socket.remoteAddress)) {
+  const remote = normalizeAddress(req.socket.remoteAddress);
+  const ticketed = req.headers["x-waterdrop-ticket"] !== undefined;
+  const localInterface = isPrivateV4(normalizeAddress(req.socket.localAddress));
+  const allowed = ticketed || localInterface
+    ? store.lanTransfers.allows(req, remote)
+    : isAllowedRemote(remote);
+  if (!allowed) {
     sendJson(res, 403, { error: "WaterDrop only accepts loopback or Tailscale clients." });
     return;
   }
@@ -1253,6 +1284,15 @@ async function handleApi({ req, res, url, relative, store, getPort, getHttpsPort
       httpsPorts: getHttpsPorts?.() || [],
     });
     return;
+  }
+
+  if (req.method === "POST" && relative === "/api/lan-transfer") {
+    const id = req.headers["x-waterdrop-transfer-id"];
+    if (req.headers.origin || !isValidFileId(id)) return sendJson(res, 403, { error: "Private action required" });
+    const direction = req.headers["x-waterdrop-direction"];
+    if (store.getFolder(id)) return sendJson(res, 404, { error: "File required" });
+    const ticket = store.lanTransfers.issue(id, direction);
+    return sendJson(res, ticket ? 200 : 404, ticket || { error: "LAN transfer unavailable" });
   }
 
   if (req.method === "POST" && relative === "/api/tailscale/serve") {
@@ -1420,7 +1460,8 @@ async function handleRawUpload(req, res, store) {
     return;
   }
   const existingFile = store.get(id);
-  if (existingFile) {
+  const pendingSession = store.uploadSessions.get(id);
+  if (existingFile && !pendingSession?.finalizing) {
     req.resume();
     sendJson(res, 200, { files: [toPublicFile(existingFile, store)], duplicate: true });
     return;
@@ -1443,6 +1484,11 @@ async function handleRawUpload(req, res, store) {
     return;
   }
 
+  if (pendingSession) {
+    req.resume();
+    sendJson(res, 409, { error: "Chunked upload in progress" });
+    return;
+  }
   const tempPath = path.join(store.tmpDir, `${id}.${crypto.randomUUID()}.upload`);
   const hash = crypto.createHash("sha256");
   const chunkEncoding = cleanHeaderValue(req.headers["x-waterdrop-chunk-encoding"]).toLowerCase();
@@ -1515,9 +1561,9 @@ async function handleChunkUpload(req, res, store, { id, originalName, mimeType, 
   const uncompressedLengthHeader = cleanHeaderValue(req.headers["x-waterdrop-chunk-length"]);
   const length = Number(uncompressedLengthHeader || cleanHeaderValue(req.headers["content-length"]));
   if (
-    !Number.isInteger(offset) || offset < 0 ||
-    !Number.isInteger(totalSize) || totalSize <= 0 ||
-    !Number.isInteger(length) || length <= 0 ||
+    !Number.isSafeInteger(offset) || offset < 0 ||
+    !Number.isSafeInteger(totalSize) || totalSize <= 0 ||
+    !Number.isSafeInteger(length) || length <= 0 ||
     offset + length > totalSize ||
     (encoding && encoding !== "gzip" && encoding !== "deflate-raw")
   ) {
@@ -1539,23 +1585,24 @@ async function handleChunkUpload(req, res, store, { id, originalName, mimeType, 
       req,
     });
 
-    // The chunk whose write completes the file finalizes it. JS is single
-    // threaded, so exactly one chunk sees the byte count reach the total with
-    // finalizing still false.
-    if (session.receivedBytes >= session.totalSize && !session.finalizing) {
-      session.finalizing = true;
-      try {
-        const file = await store.finalizeUploadSession({ id, originalName, mimeType });
-        if (!file) {
-          sendJson(res, 200, { files: [], deleted: true, duplicate: true });
-          return;
-        }
-        sendJson(res, 201, { files: [file] });
-      } catch (err) {
-        session.finalizing = false;
-        await store.abortUploadSession(id, "upload-failed");
-        sendJson(res, 500, { error: `Upload failed: ${err.message}` });
+    // A timed-out request can retry while the final hash or metadata save is
+    // pending. Share the commit, including its failure, with every such retry.
+    if (session.receivedBytes === session.totalSize) {
+      const duplicate = Boolean(session.finalizing);
+      if (!duplicate) {
+        session.finalizing = store.finalizeUploadSession({ id, originalName, mimeType })
+          .catch(async (err) => {
+            if (store.uploadSessions.get(id) === session) await store.abortUploadSession(id, "upload-failed");
+            throw err;
+          })
+          .finally(() => {
+            if (store.uploadSessions.get(id) === session) store.uploadSessions.delete(id);
+          });
       }
+      const file = await session.finalizing;
+      if (!file) sendJson(res, 200, { files: [], deleted: true, duplicate: true });
+      else if (duplicate) sendJson(res, 200, { files: [file], duplicate: true });
+      else sendJson(res, 201, { files: [file] });
       return;
     }
 
@@ -1566,7 +1613,7 @@ async function handleChunkUpload(req, res, store, { id, originalName, mimeType, 
       throw err;
     }
     // One failed chunk doesn't kill the file — the client just retries it.
-    sendJson(res, 500, { error: `Chunk failed: ${err.message}` });
+    sendJson(res, err.code === "UPLOAD_CONFLICT" ? 409 : 500, { error: `Chunk failed: ${err.message}` });
   }
 }
 
@@ -2011,56 +2058,48 @@ function pipeFileToResponse(res, filePath, options) {
 // disk read N+1 before writing buffer N to the socket so disk I/O overlaps
 // completely with TCP flushing, with zero per-chunk open/stat/close overhead.
 async function streamHandleRangeToResponse(res, handle, offset, length) {
-  const chunkBytes = Math.min(DOWNLOAD_HIGH_WATER_MARK, length);
-  let pos = offset;
-  let remaining = length;
-  let closed = false;
-  const onClose = () => { closed = true; };
-  res.once("close", onClose);
+  const block = Math.min(DOWNLOAD_HIGH_WATER_MARK, length);
+  const buffers = [Buffer.allocUnsafe(block)];
+  if (length > block) buffers.push(Buffer.allocUnsafe(Math.min(block, length - block)));
 
-  const startRead = () => {
-    if (remaining <= 0 || closed || res.destroyed) return null;
-    const toRead = Math.min(chunkBytes, remaining);
-    const readPos = pos;
-    pos += toRead;
-    remaining -= toRead;
-    const buf = Buffer.allocUnsafe(toRead);
-    return handle.read(buf, 0, toRead, readPos).then(({ bytesRead }) =>
-      bytesRead <= 0 ? null : bytesRead === toRead ? buf : buf.subarray(0, bytesRead)
-    );
-  };
+  async function readBlock(index, position) {
+    const buf = buffers[index % 2];
+    const count = Math.min(buf.length, length - position);
+    let filled = 0;
+    while (filled < count) {
+      const { bytesRead } = await handle.read(buf, filled, count - filled, offset + position + filled);
+      if (!bytesRead) throw new Error("Unexpected EOF reading download");
+      filled += bytesRead;
+    }
+    return count === buf.length ? buf : buf.subarray(0, count);
+  }
 
-  let nextRead = null;
+  let index = 0;
+  let sent = 0;
+  let pending = readBlock(index, sent);
   try {
-    nextRead = startRead();
-    while (nextRead && !closed && !res.destroyed) {
-      const data = await nextRead;
-      nextRead = null;
-      if (!data || closed || res.destroyed) break;
-      nextRead = startRead();
-      if (!res.write(data)) {
-        await new Promise((resolve) => {
-          if (closed || res.destroyed) {
-            resolve();
-            return;
-          }
-          const cleanup = () => {
-            res.off("drain", onDrain);
-            res.off("close", onEnd);
-          };
-          const onDrain = () => { cleanup(); resolve(); };
-          const onEnd = () => { cleanup(); resolve(); };
-          res.once("drain", onDrain);
-          res.once("close", onEnd);
+    while (pending && !res.destroyed) {
+      const data = await pending;
+      if (res.destroyed) return;
+      sent += data.length;
+      pending = sent < length ? readBlock(++index, sent) : null;
+      // Observe prefetch errors even when a slow client delays the next await.
+      pending?.catch(() => {});
+      // Only the write callback guarantees the buffer is safe to reuse.
+      await new Promise((resolve, reject) => {
+        const onClose = () => resolve();
+        res.once("close", onClose);
+        res.write(data, (err) => {
+          res.off("close", onClose);
+          if (err) reject(err);
+          else resolve();
         });
-      }
+      });
     }
-    if (!closed && !res.destroyed) res.end();
+    if (!res.destroyed) res.end();
   } finally {
-    if (nextRead) {
-      await nextRead.catch(() => {});
-    }
-    res.off("close", onClose);
+    // Do not release the shared handle until the speculative read finishes.
+    await pending?.catch(() => {});
   }
 }
 
@@ -2112,6 +2151,7 @@ function writeRequestToHandle({ session, offset, expectedLength, encoding, req, 
     const enqueueWrite = () => {
       if (pendingBytes === 0) return;
       const merged = pending.length === 1 ? pending[0] : Buffer.concat(pending, pendingBytes);
+      if (hashParts) hashParts.push(merged);
       const batchBytes = pendingBytes;
       const batchPos = writePos;
       pending = [];
@@ -2179,7 +2219,6 @@ function writeRequestToHandle({ session, offset, expectedLength, encoding, req, 
         fail(new Error(`Chunk exceeded expected length (${written} > ${expectedLength})`));
         return;
       }
-      if (hashParts) hashParts.push(chunk);
       pending.push(chunk);
       pendingBytes += chunk.length;
       onBytes?.(written);
@@ -2259,9 +2298,46 @@ function scheduleSessionIncrementalHash(session) {
     });
 }
 
+// Half-open ranges. Search the merged runs, not the per-chunk retry map.
+function firstRangeAfter(ranges, offset) {
+  let low = 0;
+  let high = ranges.length;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    if (ranges[mid].end <= offset) low = mid + 1;
+    else high = mid;
+  }
+  return low;
+}
+
+function overlapsUploadRange(session, start, end) {
+  const next = session.covered[firstRangeAfter(session.covered, start)];
+  if (next && next.start < end) return true;
+  for (const [offset, write] of session.writing) {
+    if (offset < end && offset + write.length > start) return true;
+  }
+  return false;
+}
+
+function addCommittedRange(ranges, start, end) {
+  const index = firstRangeAfter(ranges, start);
+  const left = ranges[index - 1];
+  const right = ranges[index];
+  if (left?.end === start) {
+    left.end = end;
+    if (right?.start === end) {
+      left.end = right.end;
+      ranges.splice(index, 1);
+    }
+  } else if (right?.start === end) {
+    right.start = start;
+  } else {
+    ranges.splice(index, 0, { start, end });
+  }
+}
+
 async function waitForSessionWrites(session) {
-  if (!session || session.activeWrites <= 0) return;
-  await new Promise((resolve) => session.writeWaiters.push(resolve));
+  await Promise.allSettled(Array.from(session.writing.values(), (write) => write.done));
 }
 
 async function closeSessionHandle(session) {
@@ -2659,7 +2735,7 @@ function parseRange(header, size) {
   return { start, end };
 }
 
-async function listenWithFallback(server, preferredPort) {
+async function listenWithFallback(server, preferredPort, bindHost) {
   for (let offset = 0; offset < 30; offset += 1) {
     const port = preferredPort + offset;
     try {
@@ -2674,7 +2750,7 @@ async function listenWithFallback(server, preferredPort) {
         };
         server.once("error", onError);
         server.once("listening", onListening);
-        server.listen(port, "0.0.0.0");
+        server.listen(port, bindHost);
       });
       return port;
     } catch (err) {

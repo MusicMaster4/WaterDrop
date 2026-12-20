@@ -19,6 +19,8 @@ import dev.jubarte.waterdrop.model.TransferKind
 import dev.jubarte.waterdrop.model.TransferStatus
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
@@ -31,6 +33,8 @@ import kotlinx.coroutines.launch
 class TransferForegroundService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    private var updates: Job? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -48,7 +52,10 @@ class TransferForegroundService : Service() {
             startForeground(NOTIFICATION_ID, notification)
         }
 
-        scope.launch {
+        // Each file starts the service again. Keep a single collector and let
+        // StateFlow conflate progress while the notification is rate limited.
+        if (updates?.isActive == true) return START_NOT_STICKY
+        updates = scope.launch {
             TransferRepository.transfers.collect { list ->
                 val running = list.filter { it.status == TransferStatus.ACTIVE }
                 if (running.isEmpty()) {
@@ -57,6 +64,7 @@ class TransferForegroundService : Service() {
                 } else {
                     val manager = getSystemService(NotificationManager::class.java)
                     manager?.notify(NOTIFICATION_ID, buildNotification(running))
+                    delay(500)
                 }
             }
         }
