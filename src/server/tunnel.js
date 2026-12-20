@@ -8,26 +8,35 @@ const os = require("node:os");
 const { spawn } = require("node:child_process");
 const { once } = require("node:events");
 const { digest } = require("./tunnelBuild.json");
+const { waitForPage } = require("./tunnelReady");
 
 async function openTunnel(handler, onLost, signal) {
   const dir = process.resourcesPath && __dirname.includes("app.asar")
     ? path.join(process.resourcesPath, "tunnel")
     : path.resolve(__dirname, "../../build/tunnel");
   const binary = path.join(dir, "cloudflared.exe");
-  const hash = crypto.createHash("sha256").update(await fs.readFile(binary)).digest("hex");
-  if (hash !== digest) throw new Error("Invalid tunnel binary");
+  async function verifyBinary() {
+    const hash = crypto.createHash("sha256");
+    const stream = require("node:fs").createReadStream(binary, { highWaterMark: 1024 * 1024, signal });
+    for await (const chunk of stream) hash.update(chunk);
+    if (hash.digest("hex") !== digest) throw new Error("Invalid tunnel binary");
+  }
 
   // Even an orphaned tunnel cannot forward traffic to another application
   // that happens to reuse this port. Only this process has the TLS key.
   const name = crypto.randomUUID() + ".invalid";
-  const pem = await require("selfsigned").generate([{ name: "commonName", value: name }], {
-    keyType: "ec", curve: "P-256", algorithm: "sha256",
-    extensions: [{ name: "subjectAltName", altNames: [{ type: 2, value: name }] }],
-  });
+  const [pem] = await Promise.all([
+    require("selfsigned").generate([{ name: "commonName", value: name }], {
+      keyType: "ec", curve: "P-256", algorithm: "sha256",
+      extensions: [{ name: "subjectAltName", altNames: [{ type: 2, value: name }] }],
+    }),
+    verifyBinary(),
+  ]);
   const server = https.createServer({
-    key: pem.private, cert: pem.cert, maxHeaderSize: 8192,
+    key: pem.private, cert: pem.cert, maxHeaderSize: 8192, highWaterMark: 512 * 1024,
     requestTimeout: 15000, headersTimeout: 10000, keepAliveTimeout: 5000,
   }, handler);
+  server.on("secureConnection", socket => socket.setNoDelay(true));
   server.maxConnections = 64;
   const temp = await fs.mkdtemp(path.join(os.tmpdir(), "wd-tunnel-"));
   let child;
@@ -77,22 +86,9 @@ async function openTunnel(handler, onLost, signal) {
         }
       });
     });
-    // Wait for DNS propagation and a round trip through the actual tunnel.
-    // The landing page is inert without a fragment. Never probe a live key.
-    const { setTimeout: delay } = require("node:timers/promises");
-    for (let attempt = 0; attempt < 12; attempt++) {
-      await delay(attempt ? 2500 : 13000, null, { signal });
-      if (closed) break;
-      const response = await fetch(origin, {
-        redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(4000)]),
-      }).catch(() => null);
-      if (response?.ok && response.headers.get("x-waterdrop-page") === "1") {
-        await response.body.cancel();
-        return { origin, close };
-      }
-      await response?.body?.cancel();
-    }
-    throw new Error("Share page unavailable");
+    await waitForPage(origin, signal);
+    if (closed) throw new Error("Tunnel stopped");
+    return { origin, close };
   } catch (error) {
     close();
     throw error;

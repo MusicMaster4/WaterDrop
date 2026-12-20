@@ -5,10 +5,8 @@
 //   1. Multi-origin parallel HTTP/1.1 TCP pools (6 connections per direct HTTPS
 //      origin -> up to 16 independent TCP streams across 3 ports, or 8 pipelined
 //      HTTP/2 streams on Tailscale Serve to bypass per-stream flow windows).
-//   2. Adaptive chunk sizing: starts small (512 KB–1 MB) for instant progress
-//      movement (never stuck at 1%), scales dynamically to target ~1s per chunk
-//      (256 KB on slow links up to 12 MB on gigabit LAN), and splits the tail
-//      across active workers so no slow stream stalls the final 5%.
+//   2. Adaptive chunks sized from observed throughput, including server ACKs
+//      on uploads. Small initial requests limit retry cost on narrow links.
 //   3. Transparent fast gzip compression for compressible files (probed in <1ms;
 //      already-compressed media/archives bypass compression with zero CPU cost).
 //   4. Streaming byte-level progress (`ReadableStream` reader on download, XHR
@@ -16,13 +14,16 @@
 //      failover, and server-assisted resume on retries.
 
 export const MIN_CHUNK_BYTES = 256 * 1024;
+export const LARGE_FILE_MIN_CHUNK_BYTES = 2 * 1024 * 1024;
+export const HUGE_FILE_MIN_CHUNK_BYTES = 3 * 1024 * 1024;
 export const INITIAL_SMALL_CHUNK_BYTES = 512 * 1024;
-export const INITIAL_LARGE_CHUNK_BYTES = 1024 * 1024;
+export const INITIAL_LARGE_CHUNK_BYTES = 2 * 1024 * 1024;
 export const DOWNLOAD_CHUNK_SIZE = 4 * 1024 * 1024;
 export const UPLOAD_CHUNK_SIZE = 4 * 1024 * 1024;
-export const MAX_CHUNK_BYTES = 8 * 1024 * 1024;
-export const MAX_FAST_CHUNK_BYTES = 12 * 1024 * 1024;
+export const MAX_CHUNK_BYTES = 16 * 1024 * 1024;
+export const MAX_FAST_CHUNK_BYTES = 24 * 1024 * 1024;
 export const PER_ORIGIN_CONNECTIONS = 6;
+export const INITIAL_PARALLEL_WORKERS = 4;
 export const MAX_PARALLEL_DOWNLOADS = 16;
 export const MAX_PARALLEL_UPLOADS = 16;
 export const SERVE_PARALLEL_STREAMS = 8;
@@ -36,11 +37,10 @@ export const COMPRESS_PROBE_BYTES = 64 * 1024;
 
 const RETRY_DELAYS_MS = [250, 600, 1400, 2800];
 const PROGRESS_THROTTLE_MS = 80;
-// Detect dead/blackholed sockets quickly (12s with zero wire bytes) without
-// interrupting slow-but-steady links, while allowing up to 30s for server
-// commit/finalization once all chunk bytes are sent.
+// Once a download starts, only time out when the stream stops progressing.
 const CHUNK_IDLE_TIMEOUT_MS = 12 * 1000;
-const CHUNK_RESPONSE_TIMEOUT_MS = 30 * 1000;
+const DOWNLOAD_RESPONSE_TIMEOUT_MS = 30 * 1000;
+const UPLOAD_RESPONSE_TIMEOUT_MS = 90 * 1000;
 
 const INCOMPRESSIBLE_EXT_RE =
   /\.(?:jpe?g|png|gif|webp|avif|heic|heif|jxl|mp4|m4v|mov|mkv|webm|avi|flv|3gp|m2ts|mp3|aac|m4a|ogg|opus|flac|wma|zip|rar|7z|gz|tgz|bz2|xz|zst|lz4|br|apk|ipa|jar|war|docx|xlsx|pptx|odt|ods|odp|epub|woff2?|deb|rpm|cab|dmg|pkg)$/i;
@@ -172,21 +172,104 @@ function roundToStep(value, step) {
   return Math.max(step, Math.round(value / step) * step);
 }
 
-function computeAdaptiveChunkSize({
+export function createAdaptiveConcurrency({
+  initialWorkers,
+  maxWorkers,
+  minEvalMs = 450,
+  maxWaitMs = 1500,
+  now = Date.now(),
+}) {
+  let phase = maxWorkers > initialWorkers ? "baseline" : "settled";
+  let targetWorkers = initialWorkers;
+  let bestWorkers = initialWorkers;
+  let bestBps = 0;
+  let phaseStartMs = now;
+  let phaseStartBytes = 0;
+  let phaseChunks = 0;
+  let phaseErrors = 0;
+
+  return {
+    getTarget() {
+      return targetWorkers;
+    },
+    onError(totalBytes = 0, atMs = Date.now()) {
+      phaseErrors += 1;
+      if (phase === "probing") {
+        targetWorkers = bestWorkers;
+        phase = "settled";
+        phaseStartMs = atMs;
+        phaseStartBytes = totalBytes;
+      }
+      return targetWorkers;
+    },
+    onChunkComplete(totalBytes, atMs = Date.now()) {
+      if (phase === "settled") return targetWorkers;
+      phaseChunks += 1;
+      const elapsedMs = atMs - phaseStartMs;
+      if (elapsedMs < minEvalMs) return targetWorkers;
+      if (phaseChunks < 2 && elapsedMs < maxWaitMs) return targetWorkers;
+
+      const windowBytes = Math.max(0, totalBytes - phaseStartBytes);
+      const windowBps = (windowBytes / elapsedMs) * 1000;
+      const step = windowBps >= 25 * 1024 * 1024 ? 4 : 2;
+
+      if (phase === "baseline") {
+        bestBps = windowBps;
+        bestWorkers = targetWorkers;
+        if (phaseErrors === 0 && targetWorkers < maxWorkers) {
+          targetWorkers = Math.min(maxWorkers, targetWorkers + step);
+          phase = "probing";
+        } else {
+          phase = "settled";
+        }
+      } else if (phase === "probing") {
+        if (phaseErrors === 0 && windowBps >= bestBps * 1.1 && targetWorkers < maxWorkers) {
+          bestBps = windowBps;
+          bestWorkers = targetWorkers;
+          targetWorkers = Math.min(maxWorkers, targetWorkers + step);
+        } else if (phaseErrors === 0 && windowBps >= bestBps * 1.04) {
+          bestBps = windowBps;
+          bestWorkers = targetWorkers;
+          phase = "settled";
+        } else {
+          targetWorkers = bestWorkers;
+          phase = "settled";
+        }
+      }
+      phaseStartMs = atMs;
+      phaseStartBytes = totalBytes;
+      phaseChunks = 0;
+      phaseErrors = 0;
+      return targetWorkers;
+    },
+  };
+}
+
+export function computeAdaptiveChunkSize({
   remaining,
   totalSize,
   allocatedCount,
   activeWorkers,
   speedBps,
   isParallel,
+  isUpload = false,
 }) {
   if (!isParallel) return remaining;
 
-  const initialChunk =
-    totalSize <= 12 * 1024 * 1024 ? INITIAL_SMALL_CHUNK_BYTES : INITIAL_LARGE_CHUNK_BYTES;
+  // XHR may queue an entire request before the first byte is acknowledged.
+  if (isUpload && (allocatedCount < activeWorkers || speedBps <= 0)) {
+    return Math.min(remaining, MIN_CHUNK_BYTES);
+  }
 
-  // First wave uses nimble chunks so progress moves off 0% immediately and we
-  // get an accurate throughput measurement within ~200ms.
+  const initialChunk =
+    totalSize <= 12 * 1024 * 1024
+      ? INITIAL_SMALL_CHUNK_BYTES
+      : totalSize <= 32 * 1024 * 1024
+        ? 1024 * 1024
+        : INITIAL_LARGE_CHUNK_BYTES;
+
+  // First wave uses nimble chunks to establish baseline throughput/RTT while
+  // live stream progress ticks smoothly on every network packet.
   if (allocatedCount < activeWorkers || speedBps <= 0) {
     const evenInitial = Math.max(
       MIN_CHUNK_BYTES,
@@ -195,10 +278,20 @@ function computeAdaptiveChunkSize({
     return Math.min(remaining, Math.min(initialChunk, evenInitial));
   }
 
+  const minFloor =
+    totalSize >= 64 * 1024 * 1024
+      ? HUGE_FILE_MIN_CHUNK_BYTES
+      : totalSize >= 16 * 1024 * 1024
+        ? LARGE_FILE_MIN_CHUNK_BYTES
+        : MIN_CHUNK_BYTES;
+  const maxAllowed = isUpload ? MAX_CHUNK_BYTES : MAX_FAST_CHUNK_BYTES;
+  const targetSeconds = isUpload ? 4.0 : 5.5;
   const perWorkerBps = speedBps / Math.max(1, activeWorkers);
-  const maxAllowed = speedBps > 40 * 1024 * 1024 ? MAX_FAST_CHUNK_BYTES : MAX_CHUNK_BYTES;
-  let target = roundToStep(perWorkerBps * 1.15, MIN_CHUNK_BYTES);
-  target = Math.max(MIN_CHUNK_BYTES, Math.min(maxAllowed, target));
+  let target = roundToStep(perWorkerBps * targetSeconds, MIN_CHUNK_BYTES);
+  // Keep the large-file floor on fast links, but limit it to roughly ten
+  // seconds of work per connection when bandwidth is scarce.
+  const retryBudget = roundToStep(perWorkerBps * 10, MIN_CHUNK_BYTES);
+  target = Math.max(Math.min(minFloor, retryBudget), Math.min(maxAllowed, target));
 
   // Split the tail evenly across active workers so nobody gets stuck waiting on
   // one huge final chunk while all other connections sit idle.
@@ -226,6 +319,32 @@ function sleep(ms, signal) {
     };
     signal?.addEventListener?.("abort", onAbort, { once: true });
   });
+}
+
+// Observe new workers immediately, including those spawned during ramp-up.
+// A failed transfer must stop all requests before a resume can take its place.
+async function runWorkers(initialWorkers, signal, runWorker) {
+  if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  const workers = [];
+  let failure;
+  const spawn = () => {
+    const workerId = workers.length;
+    workers.push(runWorker(workerId, controller.signal, spawn).catch((err) => {
+      failure ??= err;
+      abort();
+    }));
+  };
+  signal?.addEventListener("abort", abort, { once: true });
+  try {
+    for (let i = 0; i < initialWorkers; i += 1) spawn();
+    for (const worker of workers) await worker;
+    if (failure) throw failure;
+    if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+  } finally {
+    signal?.removeEventListener("abort", abort);
+  }
 }
 
 function normalizeOriginList(urls, fallbackUrl) {
@@ -294,16 +413,22 @@ export async function parallelDownload(
     : isDirect
       ? Math.min(MAX_PARALLEL_DOWNLOADS, healthyDirect.length * PER_ORIGIN_CONNECTIONS)
       : SERVE_PARALLEL_STREAMS;
-  const initialWorkers = Math.min(maxWorkers, PER_ORIGIN_CONNECTIONS);
+  const initialWorkers = !isMultiChunk
+    ? 1
+    : size < 4 * 1024 * 1024
+      ? Math.min(maxWorkers, 2)
+      : Math.min(maxWorkers, INITIAL_PARALLEL_WORKERS);
 
   const speedTracker = createSpeedTracker();
+  const concurrency = createAdaptiveConcurrency({ initialWorkers, maxWorkers });
   const parts = [];
   let cursor = 0;
   let allocatedSeq = 0;
   let receivedBytes = 0;
   let compressed = false;
   let useChunkEndpoint = true;
-  let activeWorkerCount = initialWorkers;
+  let activeWorkerCount = 0;
+  let peakWorkerCount = initialWorkers;
   let lastEmitAt = 0;
 
   const emitProgress = (force = false) => {
@@ -319,7 +444,7 @@ export async function parallelDownload(
       speedBps,
       etaSeconds: speedTracker.getEta(receivedBytes, size),
       compressed,
-      parallelCount: activeWorkerCount,
+      parallelCount: Math.max(1, activeWorkerCount),
     });
   };
 
@@ -340,21 +465,25 @@ export async function parallelDownload(
       remaining,
       totalSize: size,
       allocatedCount: allocatedSeq,
-      activeWorkers: activeWorkerCount,
+      activeWorkers: Math.max(1, activeWorkerCount),
       speedBps: speedTracker.getSpeed(),
       isParallel: isMultiChunk,
+      isUpload: false,
     });
     const task = {
       seq: allocatedSeq++,
+      pieces: [],
+      saved: 0,
       start: cursor,
       end: cursor + length,
-      length,
     };
     cursor += length;
     return task;
   };
 
-  const fetchTaskOnce = async (task, origin, isFirstChunk) => {
+  const fetchTaskOnce = async (task, origin, signal) => {
+    const start = task.start + task.saved;
+    const expected = task.end - start;
     const controller = new AbortController();
     let timedOut = false;
     const onParentAbort = () => controller.abort();
@@ -369,66 +498,86 @@ export async function parallelDownload(
         controller.abort();
       }, timeoutMs);
     };
-    resetStallTimer(CHUNK_RESPONSE_TIMEOUT_MS);
+    resetStallTimer(DOWNLOAD_RESPONSE_TIMEOUT_MS);
 
+    const pieces = [];
     let chunkReceived = 0;
+    let canKeepPrefix = false;
+    const append = (value) => {
+      if (!value?.byteLength) return;
+      if (chunkReceived + value.byteLength > expected) {
+        canKeepPrefix = false;
+        throw new Error("Oversized download chunk");
+      }
+      resetStallTimer();
+      pieces.push(value);
+      chunkReceived += value.byteLength;
+      receivedBytes += value.byteLength;
+      emitProgress();
+    };
     try {
       const headers = {};
-      if (!isFirstChunk) headers["X-WaterDrop-No-Count"] = "1";
+      if (task.seq !== 0) headers["X-WaterDrop-No-Count"] = "1";
 
       let response;
       if (useChunkEndpoint) {
-        const url = buildChunkDownloadUrl(origin, file.id, task.start, task.length);
+        const url = buildChunkDownloadUrl(origin, file.id, start, expected);
         response = await fetch(url, { headers, signal: controller.signal, cache: "no-store" });
         if (response.status === 404) {
           useChunkEndpoint = false;
+          response.body?.cancel().catch(() => {});
+          response = null;
         }
       }
-      if (!useChunkEndpoint) {
-        headers.Range = `bytes=${task.start}-${task.end - 1}`;
+      if (!response) {
+        headers.Range = `bytes=${start}-${task.end - 1}`;
         const url = buildRangeDownloadUrl(origin, file.id);
         response = await fetch(url, { headers, signal: controller.signal, cache: "no-store" });
-        if (response.status !== 206 && !(task.start === 0 && task.length === size && response.status === 200)) {
+        if (response.status === 206) {
+          if (response.headers.get("Content-Range") !== `bytes ${start}-${task.end - 1}/${size}`) {
+            throw new Error("Unexpected download range");
+          }
+        } else if (!(start === 0 && expected === size && response.status === 200)) {
           throw new Error(`Expected 206, got ${response.status}`);
         }
-      } else if (!response.ok) {
+      } else if (response.status !== 200) {
         throw new Error(`HTTP ${response.status}`);
       }
 
-      if (response.headers.get("X-WaterDrop-Compressed") === "1") {
-        compressed = true;
+      const encoded = response.headers.get("X-WaterDrop-Compressed") === "1";
+      if (encoded) compressed = true;
+      const announced = response.headers.get("X-WaterDrop-Uncompressed-Length");
+      if (announced != null && Number(announced) !== expected) {
+        throw new Error("Unexpected download length");
       }
+      // A failed gzip stream may not have passed its integrity check.
+      canKeepPrefix = !encoded && !response.headers.get("Content-Encoding")
+        && (announced != null || response.status === 206 || Number(response.headers.get("Content-Length")) === expected);
 
-      const pieces = [];
       if (response.body && typeof response.body.getReader === "function") {
         const reader = response.body.getReader();
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
-          if (value && value.byteLength) {
-            resetStallTimer();
-            pieces.push(value);
-            chunkReceived += value.byteLength;
-            receivedBytes += value.byteLength;
-            emitProgress();
-          }
+          append(value);
         }
       } else {
-        const buf = new Uint8Array(await response.arrayBuffer());
-        pieces.push(buf);
-        chunkReceived = buf.byteLength;
-        receivedBytes += buf.byteLength;
-        emitProgress();
+        append(new Uint8Array(await response.arrayBuffer()));
       }
 
-      if (chunkReceived !== task.length) {
-        throw new Error(`Chunk size mismatch (expected ${task.length}, got ${chunkReceived})`);
+      if (chunkReceived !== expected) {
+        throw new Error(`Chunk size mismatch (expected ${expected}, got ${chunkReceived})`);
       }
-      return pieces;
+      // Release network buffers as chunks finish. The final Blob can refer
+      // directly to these Blobs instead of copying the entire file at once.
+      return new Blob(task.pieces.length ? task.pieces.concat(pieces) : pieces);
     } catch (err) {
-      // Roll back partial bytes from this failed attempt before retrying.
-      if (chunkReceived > 0) {
-        receivedBytes = Math.max(0, receivedBytes - chunkReceived);
+      controller.abort();
+      if (canKeepPrefix && chunkReceived > 0 && chunkReceived < expected && !signal.aborted) {
+        task.pieces.push(new Blob(pieces));
+        task.saved += chunkReceived;
+      } else if (chunkReceived > 0) {
+        receivedBytes -= chunkReceived;
         emitProgress(true);
       }
       if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
@@ -440,77 +589,56 @@ export async function parallelDownload(
     }
   };
 
-  let extraWorkersSpawned = false;
-  const workerPromises = [];
-
-  const runWorker = async (workerId) => {
-    while (true) {
-      if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
-      const task = allocateTask();
-      if (!task) return;
-
-      let lastErr = null;
-      let success = false;
-      for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt += 1) {
+  const runWorker = async (workerId, signal, spawnWorker) => {
+    activeWorkerCount += 1;
+    peakWorkerCount = Math.max(peakWorkerCount, activeWorkerCount);
+    try {
+      while (true) {
         if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
-        const { origin, direct } = pickOrigin(workerId, attempt);
-        try {
-          const pieces = await fetchTaskOnce(task, origin, task.seq === 0);
-          parts[task.seq] = pieces;
-          success = true;
+        if (activeWorkerCount > concurrency.getTarget()) return;
+        const task = allocateTask();
+        if (!task) return;
 
-          // After the first wave confirms healthy throughput on multi-origin
-          // direct HTTPS, ramp up extra connections (6 -> 12 -> 16 on large files).
-          if (!extraWorkersSpawned && maxWorkers > initialWorkers && cursor < size && size >= 6 * 1024 * 1024) {
-            extraWorkersSpawned = true;
-            const targetWorkers = size >= 24 * 1024 * 1024 ? maxWorkers : Math.min(maxWorkers, 12);
-            for (let extraId = initialWorkers; extraId < targetWorkers; extraId += 1) {
-              activeWorkerCount += 1;
-              workerPromises.push(runWorker(extraId));
+        let lastErr = null;
+        let success = false;
+        for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt += 1) {
+          if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+          const { origin, direct } = pickOrigin(workerId, attempt);
+          try {
+            parts[task.seq] = await fetchTaskOnce(task, origin, signal);
+            success = true;
+
+            const desired = concurrency.onChunkComplete(receivedBytes);
+            while (!signal.aborted && activeWorkerCount < desired && cursor < size) {
+              spawnWorker();
+            }
+            break;
+          } catch (err) {
+            if (err?.name === "AbortError") throw err;
+            lastErr = err;
+            concurrency.onError(receivedBytes);
+            if (direct) {
+              const idx = healthyDirect.indexOf(origin);
+              if (idx !== -1) healthyDirect.splice(idx, 1);
+            }
+            if (attempt < RETRY_DELAYS_MS.length) {
+              await sleep(RETRY_DELAYS_MS[attempt], signal);
             }
           }
-          break;
-        } catch (err) {
-          if (err?.name === "AbortError") throw err;
-          lastErr = err;
-          if (direct) {
-            const idx = healthyDirect.indexOf(origin);
-            if (idx !== -1) healthyDirect.splice(idx, 1);
-          }
-          if (attempt < RETRY_DELAYS_MS.length) {
-            await sleep(RETRY_DELAYS_MS[attempt], signal);
-          }
         }
+        if (!success) throw lastErr || new Error("Download failed");
       }
-      if (!success) throw lastErr || new Error("Download failed");
+    } finally {
+      activeWorkerCount = Math.max(0, activeWorkerCount - 1);
     }
   };
 
   emitProgress(true);
-  for (let i = 0; i < initialWorkers; i += 1) {
-    workerPromises.push(runWorker(i));
-  }
-  // Wait for both initial and any dynamically spawned ramp-up workers.
-  let checked = 0;
-  while (checked < workerPromises.length) {
-    const batch = workerPromises.slice(checked);
-    checked = workerPromises.length;
-    await Promise.all(batch);
-  }
-
+  await runWorkers(initialWorkers, signal, runWorker);
   emitProgress(true);
-  const flatParts = [];
-  for (let i = 0; i < parts.length; i += 1) {
-    const chunkPieces = parts[i];
-    if (chunkPieces) {
-      for (let j = 0; j < chunkPieces.length; j += 1) {
-        flatParts.push(chunkPieces[j]);
-      }
-    }
-  }
-  const blob = new Blob(flatParts, { type: file.mimeType || "application/octet-stream" });
+  const blob = new Blob(parts, { type: file.mimeType || "application/octet-stream" });
   saveBlob(blob, file.name || "download");
-  return { compressed, parallelCount: activeWorkerCount };
+  return { compressed, parallelCount: peakWorkerCount };
 }
 
 function saveBlob(blob, filename) {
@@ -523,6 +651,22 @@ function saveBlob(blob, filename) {
   anchor.click();
   anchor.remove();
   window.setTimeout(() => URL.revokeObjectURL(url), 60 * 1000);
+}
+
+async function fetchUploadStatus(url, signal) {
+  if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  signal?.addEventListener("abort", abort, { once: true });
+  const timer = window.setTimeout(abort, CHUNK_IDLE_TIMEOUT_MS);
+  try {
+    const res = await fetch(url, { cache: "no-store", signal: controller.signal });
+    if (!res.ok) throw new Error(`Upload status HTTP ${res.status}`);
+    return await res.json();
+  } finally {
+    window.clearTimeout(timer);
+    signal?.removeEventListener("abort", abort);
+  }
 }
 
 // Compute missing byte intervals when resuming a partially uploaded file.
@@ -703,54 +847,63 @@ export async function parallelUpload({
   const maxWorkers = isDirect
     ? Math.min(MAX_PARALLEL_UPLOADS, healthyDirect.length * PER_ORIGIN_CONNECTIONS)
     : SERVE_PARALLEL_STREAMS;
-  const initialWorkers = Math.min(maxWorkers, PER_ORIGIN_CONNECTIONS);
+  const initialWorkers =
+    size < 4 * 1024 * 1024
+      ? Math.min(maxWorkers, 2)
+      : Math.min(maxWorkers, INITIAL_PARALLEL_WORKERS);
 
-  // Check if the server already has chunks from a prior interrupted attempt.
-  let missingRanges = [{ start: 0, end: size }];
-  let completedBytes = 0;
-  if (resume && id) {
-    try {
-      const statusUrl = buildUploadStatusEndpoint(fallbackOrigin, id);
-      const res = await fetch(statusUrl, { cache: "no-store", signal });
-      if (res.ok) {
-        const info = await res.json();
-        if (info?.deleted) return { deleted: true };
-        if (info?.completed && info?.file) return info.file;
-        if (info?.exists && Array.isArray(info.received) && info.received.length) {
-          const computed = computeMissingRanges(size, info.received);
-          missingRanges = computed.ranges;
-          completedBytes = computed.receivedBytes;
-        }
+  const statusUrl = buildUploadStatusEndpoint(fallbackOrigin, id);
+  const readStatus = async (requireCommit) => {
+    let lastError;
+    let retries = RETRY_DELAYS_MS.length;
+    for (let attempt = 0; attempt <= retries; attempt += 1) {
+      if (attempt) await sleep(RETRY_DELAYS_MS[attempt - 1] ?? 3000, signal);
+      let info;
+      try {
+        info = await fetchUploadStatus(statusUrl, signal);
+      } catch (err) {
+        if (signal?.aborted) throw err;
+        lastError = err;
+        continue;
       }
-    } catch (err) {
-      if (err?.name === "AbortError") throw err;
+      onActivity?.();
+      if (info?.deleted) return { file: { deleted: true } };
+      if (info?.completed && info.file) return { file: info.file };
+      // A responsive server hashing a large file can take longer than the
+      // usual five-second retry window. Allow another 30 seconds to commit.
+      if (info?.finalizing) retries = RETRY_DELAYS_MS.length + 10;
+      if (info?.finalizing || info?.completed || requireCommit) continue;
+      if (info?.exists === false) return computeMissingRanges(size, []);
+      if (info?.exists && Array.isArray(info.received)) {
+        if (info.totalSize != null && Number(info.totalSize) !== size) {
+          throw new Error("Upload size changed");
+        }
+        const plan = computeMissingRanges(size, info.received);
+        if (plan.ranges.length) return plan;
+        // An older server may have received every range but still be hashing.
+      }
     }
-  }
+    throw new Error("Could not confirm upload status. Retry to resume.", { cause: lastError });
+  };
 
-  // Probe compressibility on first 64 KB (<1ms). Media/archives skip immediately.
+  // Never invent new adaptive boundaries if the previous plan is unknown.
+  let plan = resume && id ? await readStatus(false) : computeMissingRanges(size, []);
+  if (plan.file) return plan.file;
+
   const enableCompression = await probeCompressible(blob, name, mimeType);
-
   const speedTracker = createSpeedTracker();
+  const concurrency = createAdaptiveConcurrency({ initialWorkers, maxWorkers });
   const inFlightBytes = new Map();
   let rangeIdx = 0;
-  let rangeCursor = missingRanges.length ? missingRanges[0].start : size;
+  let rangeCursor = plan.ranges[0].start;
+  let completedBytes = plan.receivedBytes;
+  let acknowledgedPerStream = 0;
   let allocatedCount = 0;
-  let activeWorkerCount = initialWorkers;
+  let activeWorkerCount = 0;
   let compressedAny = false;
   let lastEmitAt = 0;
   let resultFile = null;
-  let deleted = false;
-  let finishedElsewhere = false;
-
-  const remainingTotal = () => {
-    let rem = 0;
-    for (let i = rangeIdx; i < missingRanges.length; i += 1) {
-      const s = i === rangeIdx ? rangeCursor : missingRanges[i].start;
-      rem += Math.max(0, missingRanges[i].end - s);
-    }
-    return rem;
-  };
-  const initialRemaining = Math.max(1, remainingTotal());
+  let refreshPlan = false;
 
   const currentLoadedBytes = () => {
     let active = 0;
@@ -772,27 +925,31 @@ export async function parallelUpload({
       speedBps,
       etaSeconds: speedTracker.getEta(loaded, size),
       compressed: compressedAny,
-      parallelCount: activeWorkerCount,
+      parallelCount: Math.max(1, activeWorkerCount),
     });
   };
 
-  const allocateChunk = () => {
-    if (deleted || finishedElsewhere) return null;
-    while (rangeIdx < missingRanges.length && rangeCursor >= missingRanges[rangeIdx].end) {
+  const hasMore = () => {
+    if (resultFile || refreshPlan) return false;
+    while (rangeIdx < plan.ranges.length && rangeCursor >= plan.ranges[rangeIdx].end) {
       rangeIdx += 1;
-      if (rangeIdx < missingRanges.length) rangeCursor = missingRanges[rangeIdx].start;
+      if (rangeIdx < plan.ranges.length) rangeCursor = plan.ranges[rangeIdx].start;
     }
-    if (rangeIdx >= missingRanges.length) return null;
+    return rangeIdx < plan.ranges.length;
+  };
 
-    const currentRange = missingRanges[rangeIdx];
+  const allocateChunk = () => {
+    if (!hasMore()) return null;
+    const currentRange = plan.ranges[rangeIdx];
     const remainingInRange = currentRange.end - rangeCursor;
     const length = computeAdaptiveChunkSize({
       remaining: remainingInRange,
-      totalSize: initialRemaining,
+      totalSize: size - plan.receivedBytes,
       allocatedCount,
-      activeWorkers: activeWorkerCount,
-      speedBps: speedTracker.getSpeed(),
+      activeWorkers: Math.max(1, activeWorkerCount),
+      speedBps: acknowledgedPerStream * activeWorkerCount,
       isParallel: true,
+      isUpload: true,
     });
     const task = {
       id: allocatedCount++,
@@ -814,7 +971,7 @@ export async function parallelUpload({
     return { origin: fallbackOrigin, direct: false };
   };
 
-  const sendChunkOnce = async (task, origin) => {
+  const prepareChunk = async (task) => {
     const slice = blob.slice(task.start, task.end);
     let payload = slice;
     let chunkCompressed = false;
@@ -829,6 +986,10 @@ export async function parallelUpload({
       } catch {}
     }
 
+    return { payload, chunkCompressed };
+  };
+
+  const sendChunkOnce = (task, { payload, chunkCompressed }, origin, signal) => {
     return new Promise((resolve, reject) => {
       if (signal?.aborted) {
         reject(new DOMException("Aborted", "AbortError"));
@@ -874,7 +1035,9 @@ export async function parallelUpload({
         emitProgress();
       };
       xhr.upload.onload = () => {
-        resetStallTimer(CHUNK_RESPONSE_TIMEOUT_MS);
+        // XHR reports completion when bytes enter the socket buffer. A slow
+        // uplink can still be sending those bytes long after this event.
+        resetStallTimer(UPLOAD_RESPONSE_TIMEOUT_MS);
         onActivity?.();
         inFlightBytes.set(task.id, task.length);
         emitProgress();
@@ -883,7 +1046,9 @@ export async function parallelUpload({
         cleanup();
         onActivity?.();
         if (xhr.status < 200 || xhr.status >= 300) {
-          reject(new Error(`HTTP ${xhr.status}`));
+          const error = new Error(`HTTP ${xhr.status}`);
+          error.status = xhr.status;
+          reject(error);
           return;
         }
         try {
@@ -911,79 +1076,101 @@ export async function parallelUpload({
     });
   };
 
-  let extraWorkersSpawned = false;
-  const workerPromises = [];
+  const runWorker = async (workerId, signal, spawnWorker) => {
+    activeWorkerCount += 1;
+    try {
+      while (true) {
+        if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+        if (activeWorkerCount > concurrency.getTarget()) return;
+        const task = allocateChunk();
+        if (!task) return;
 
-  const runWorker = async (workerId) => {
-    while (true) {
-      if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
-      const task = allocateChunk();
-      if (!task) return;
+        // Gzip at most once even when we have to retry on another route.
+        const body = await prepareChunk(task);
+        for (let attempt = 0; ; attempt += 1) {
+          if (resultFile || refreshPlan) return;
+          const { origin, direct } = pickOrigin(workerId, attempt);
+          const started = Date.now();
+          let data;
+          try {
+            data = await sendChunkOnce(task, body, origin, signal);
+          } catch (err) {
+            const sent = inFlightBytes.get(task.id) === task.length;
+            inFlightBytes.delete(task.id);
+            if (signal.aborted || err?.name === "AbortError") throw err;
+            if (resultFile || refreshPlan) return;
+            if (err.status === 409) {
+              // A concurrent attempt committed a different range. Drain our
+              // in-flight requests before recalculating the remaining gaps.
+              refreshPlan = true;
+              return;
+            }
+            concurrency.onError(completedBytes - plan.receivedBytes);
+            if (direct) {
+              const idx = healthyDirect.indexOf(origin);
+              if (idx !== -1) healthyDirect.splice(idx, 1);
+            }
+            if (attempt < RETRY_DELAYS_MS.length) await sleep(RETRY_DELAYS_MS[attempt], signal);
+            if (resultFile || refreshPlan) return;
+            if (sent) {
+              // A lost response need not cost another full chunk upload.
+              const info = await fetchUploadStatus(statusUrl, signal).catch(() => null);
+              if (info?.deleted) resultFile = { deleted: true };
+              if (info?.completed && info.file) resultFile = info.file;
+              if (resultFile) return;
+              if (info?.finalizing) {
+                refreshPlan = true;
+                return;
+              }
+              if (info?.received?.some(([s, n]) => s === task.start && n === task.length)) {
+                completedBytes += task.length;
+                break;
+              }
+            }
+            if (attempt >= RETRY_DELAYS_MS.length) throw err;
+            emitProgress(true);
+            continue;
+          }
 
-      let lastErr = null;
-      let success = false;
-      for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt += 1) {
-        if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
-        const { origin, direct } = pickOrigin(workerId, attempt);
-        try {
-          const data = await sendChunkOnce(task, origin);
+          // React immediately to lower rates and ease into faster ones.
+          const rate = (task.length * 1000) / Math.max(1, Date.now() - started);
+          acknowledgedPerStream = !acknowledgedPerStream || rate < acknowledgedPerStream
+            ? rate
+            : (acknowledgedPerStream * 3 + rate) / 4;
           inFlightBytes.delete(task.id);
           completedBytes += task.length;
           emitProgress();
-
-          if (data?.deleted) {
-            deleted = true;
-            return;
-          }
-          if (data && Array.isArray(data.files) && data.files.length) {
-            resultFile = data.files[0];
-            if (data.duplicate) {
-              finishedElsewhere = true;
-              return;
-            }
-          }
-          success = true;
-
-          // Ramp up extra connections once the first wave flows (6 -> 12 -> 16).
-          if (!extraWorkersSpawned && maxWorkers > initialWorkers && remainingTotal() > 0 && size >= 6 * 1024 * 1024) {
-            extraWorkersSpawned = true;
-            const targetWorkers = size >= 24 * 1024 * 1024 ? maxWorkers : Math.min(maxWorkers, 12);
-            for (let extraId = initialWorkers; extraId < targetWorkers; extraId += 1) {
-              activeWorkerCount += 1;
-              workerPromises.push(runWorker(extraId));
-            }
+          if (data?.deleted) resultFile = { deleted: true };
+          else if (data?.files?.[0]) resultFile = data.files[0];
+          const desired = concurrency.onChunkComplete(completedBytes - plan.receivedBytes);
+          while (!signal.aborted && activeWorkerCount < desired && hasMore()) {
+            spawnWorker();
           }
           break;
-        } catch (err) {
-          inFlightBytes.delete(task.id);
-          emitProgress(true);
-          if (err?.name === "AbortError") throw err;
-          lastErr = err;
-          if (direct) {
-            const idx = healthyDirect.indexOf(origin);
-            if (idx !== -1) healthyDirect.splice(idx, 1);
-          }
-          if (attempt < RETRY_DELAYS_MS.length) {
-            await sleep(RETRY_DELAYS_MS[attempt], signal);
-          }
         }
       }
-      if (!success) throw lastErr || new Error("Upload failed");
+    } finally {
+      activeWorkerCount -= 1;
     }
   };
 
-  emitProgress(true);
-  for (let i = 0; i < initialWorkers; i += 1) {
-    workerPromises.push(runWorker(i));
-  }
-  let checked = 0;
-  while (checked < workerPromises.length) {
-    const batch = workerPromises.slice(checked);
-    checked = workerPromises.length;
-    await Promise.all(batch);
+  for (let round = 0; ; round += 1) {
+    emitProgress(true);
+    await runWorkers(initialWorkers, signal, runWorker);
+    if (resultFile || !refreshPlan) break;
+    if (round >= RETRY_DELAYS_MS.length) throw new Error("Conflicting upload ranges");
+    await sleep(RETRY_DELAYS_MS[round], signal);
+    plan = await readStatus(false);
+    if (plan.file) return plan.file;
+    completedBytes = plan.receivedBytes;
+    rangeIdx = 0;
+    rangeCursor = plan.ranges[0].start;
+    refreshPlan = false;
   }
 
+  // Individual range ACKs alone do not prove the file was committed.
+  if (!resultFile) resultFile = (await readStatus(true)).file;
+  if (!resultFile.deleted) completedBytes = size;
   emitProgress(true);
-  if (deleted) return { deleted: true };
   return resultFile;
 }

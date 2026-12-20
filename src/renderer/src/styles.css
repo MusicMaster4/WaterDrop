@@ -2200,7 +2200,6 @@ body::before {
 .share-dialog .preview-head { padding: 18px; }
 .share-dialog .file-name { font-weight: 400; color: var(--silver); margin-top: 5px; }
 .share-options { padding: 18px; display: grid; gap: 12px; grid-template-columns: minmax(0, 1fr); }
-.share-options p { margin: 0; color: var(--silver); }
 .share-options .small { text-align: center; color: var(--silver); }
 .share-options .btn { white-space: normal; }
 .share-url { color: var(--text); background: var(--bg); border: 1px solid var(--line); padding: 10px; border-radius: 8px; }

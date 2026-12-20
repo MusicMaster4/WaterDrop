@@ -96,6 +96,23 @@ test("the gateway has no shelf routes and spends one access and one ticket atomi
   assert.equal(await ok.text(), "actual payload");
 });
 
+test("consecutive links reuse an empty tunnel without restoring spent capabilities", async t => {
+  const { upload, share } = await setup(t);
+  const file = await upload("payload");
+  const first = await share(file.id);
+  const { ticket, ttlMs } = await (await claim(first)).json();
+  assert.ok(ttlMs > 0 && ttlMs <= 600000);
+  assert.equal(await (await download(first, ticket)).text(), "payload");
+  const next = await share(file.id);
+  assert.equal(next.origin, first.origin);
+  assert.notEqual(next.hash, first.hash);
+  assert.equal((await claim(first)).status, 410);
+  const replay = await download(first, ticket);
+  assert.equal(replay.status, 410);
+  assert.match(await replay.text(), /Link indisponível/);
+  assert.equal((await claim(next)).status, 200);
+});
+
 test("saved limits apply only to new links, and revocation/deletion invalidate outstanding tickets", async t => {
   const { api, upload, share, server } = await setup(t);
   const file = await upload("bytes");

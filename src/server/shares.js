@@ -31,25 +31,27 @@ function createShares(store, connect = openTunnel) {
 
   function stopTunnel() {
     clearTimeout(idle);
+    idle = null;
     controller?.abort();
     tunnel = null;
     links.clear();
     tickets.clear();
   }
 
-  function sweep() {
+  function sweep(idleMs = 15000) {
     for (const table of [links, tickets]) {
       for (const [key, entry] of table) if (!live(entry)) table.delete(key);
     }
     if (tunnel && !starting && !links.size && !tickets.size && !transfers && !idle) {
-      // Let the last response drain to the edge.
-      idle = setTimeout(stopTunnel, 15000);
+      // Keep only the empty gateway warm. Used links and tickets stay spent.
+      idle = setTimeout(stopTunnel, idleMs);
       idle.unref();
     }
   }
   const timer = setInterval(sweep, 30000);
   timer.unref();
-  store.on("files-changed", sweep);
+  const onChange = () => sweep();
+  store.on("files-changed", onChange);
 
   async function create(id) {
     const file = store.get(id);
@@ -89,17 +91,18 @@ function createShares(store, connect = openTunnel) {
     });
   }
 
+  function showPage(res, status) {
+    const nonce = token();
+    res.writeHead(status, {
+      "Content-Type": "text/html; charset=utf-8",
+      "X-WaterDrop-Page": "1",
+      "Content-Security-Policy": `default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; connect-src 'self'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'`,
+    });
+    res.end(page.replaceAll("NONCE", nonce));
+  }
+
   async function route(req, res) {
-    if (req.method === "GET" && req.url === "/") {
-      const nonce = token();
-      res.writeHead(200, {
-        "Content-Type": "text/html; charset=utf-8",
-        "X-WaterDrop-Page": "1",
-        "Content-Security-Policy": `default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; connect-src 'self'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'`,
-      });
-      res.end(page.replaceAll("NONCE", nonce));
-      return;
-    }
+    if (req.method === "GET" && req.url === "/") return showPage(res, 200);
     if (!tunnel || req.method !== "POST" || !["/claim", "/download"].includes(req.url) ||
         req.headers.origin !== tunnel.origin || req.headers.range || req.headers["transfer-encoding"] ||
         !["43", "50"].includes(req.headers["content-length"])) {
@@ -118,12 +121,12 @@ function createShares(store, connect = openTunnel) {
       const until = Math.min(entry.until, Date.now() + 10 * MINUTE);
       tickets.set(ticket, { file: entry.file, until });
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ name: entry.file.name, size: entry.file.size, ticket, until }));
+      res.end(JSON.stringify({ name: entry.file.name, size: entry.file.size, ticket, until, ttlMs: until - Date.now() }));
       return;
     }
     const key = /^ticket=([\w-]{43})$/.exec(body)?.[1];
     const entry = tickets.get(key);
-    if (!live(entry)) { res.writeHead(410); res.end(); return; }
+    if (!live(entry)) return showPage(res, 410);
     tickets.delete(key);
     transfers++;
     try {
@@ -136,11 +139,11 @@ function createShares(store, connect = openTunnel) {
         "Content-Type": "application/octet-stream",
         "Accept-Ranges": "none",
       });
-      await pipeline(fs.createReadStream(store.pathFor(file)), res);
+      await pipeline(fs.createReadStream(store.pathFor(file), { highWaterMark: 1024 * 1024 }), res);
       store.scheduleDownloadRecord(file.id);
     } finally {
       transfers--;
-      sweep();
+      sweep(90_000);
     }
   }
 
@@ -158,7 +161,7 @@ function createShares(store, connect = openTunnel) {
     close() {
       stopped = true;
       clearInterval(timer);
-      store.off("files-changed", sweep);
+      store.off("files-changed", onChange);
       stopTunnel();
     },
   };

@@ -6,8 +6,10 @@ const test = require("node:test");
 const {
   buildPairUrl,
   findServeHandler,
+  findTcpServeForward,
   probeLocalOrigin,
   proxyTargetsPort,
+  tcpForwardTargetsPort,
 } = require("../src/main/tailscale");
 
 test("finds /drop without treating a stale proxy as the current server", () => {
@@ -79,4 +81,21 @@ test("buildPairUrl encodes direct Tailnet endpoint and fallbacks for Android pai
   );
   assert.equal(parsed.searchParams.get("serve"), "https://pc.tail.ts.net/drop/");
   assert.equal(buildPairUrl({}), null);
+});
+
+test("detects Tailscale raw TCP serve forwarders targeting the active port", () => {
+  const cfg = {
+    TCP: {
+      41737: { TCPForward: "127.0.0.1:41737" },
+      443: { HTTPS: true },
+    },
+  };
+  assert.equal(findTcpServeForward(cfg, 41737), "127.0.0.1:41737");
+  assert.equal(findTcpServeForward(cfg, 41738), null);
+  assert.equal(tcpForwardTargetsPort("127.0.0.1:41737", 41737), true);
+  assert.equal(tcpForwardTargetsPort("tcp://127.0.0.1:41737", 41737), true);
+  assert.equal(tcpForwardTargetsPort("localhost:41737", 41737), true);
+  assert.equal(tcpForwardTargetsPort("[::1]:41737", 41737), true);
+  assert.equal(tcpForwardTargetsPort("127.0.0.1:41738", 41737), false);
+  assert.equal(tcpForwardTargetsPort("10.0.0.1:41737", 41737), false);
 });

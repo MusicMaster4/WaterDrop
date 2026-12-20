@@ -12,23 +12,25 @@ import javax.net.SocketFactory
 /**
  * Custom tuned HTTP clients for WaterDrop Android.
  *
- * Unlike mobile browsers (hard-capped at 6 HTTP/1.1 connections per origin and
- * unable to tune TCP buffers), `bulkClient` opens up to 24+ independent HTTP/1.1
- * TCP connections directly over Tailscale WireGuard with 2 MB socket buffers
- * and TCP_NODELAY — saturating both gigabit Wi-Fi AND high-latency/lossy links.
+ * Unlike mobile browsers (hard-capped at 6 HTTP/1.1 connections per origin),
+ * `bulkClient` opens independent HTTP/1.1 TCP connections over Tailscale
+ * WireGuard with TCP_NODELAY and lets Android's Linux kernel TCP buffer
+ * autotuning (`tcp_moderate_rcvbuf`) scale windows dynamically for both fast
+ * Wi-Fi/5G and high-RTT/DERP links without locking oversized buffers that cause
+ * bufferbloat.
  */
 object TransferHttpClient {
-
-    private const val SOCKET_BUFFER_BYTES = 2 * 1024 * 1024
 
     private class TunedSocketFactory(
         private val delegate: SocketFactory = getDefault(),
     ) : SocketFactory() {
         private fun tune(socket: Socket): Socket = socket.apply {
+            // Keep Nagle off for instant chunk headers/ACKs, but do NOT call
+            // setReceiveBufferSize/setSendBufferSize: on Linux/Android that sets
+            // SOCK_RCVBUF_LOCK / SOCK_SNDBUF_LOCK and disables kernel TCP window
+            // autotuning (causing bufferbloat on DERP/5G or clamping on fast Wi-Fi).
             runCatching { tcpNoDelay = true }
             runCatching { keepAlive = true }
-            runCatching { receiveBufferSize = SOCKET_BUFFER_BYTES }
-            runCatching { sendBufferSize = SOCKET_BUFFER_BYTES }
         }
 
         override fun createSocket(): Socket = tune(delegate.createSocket())

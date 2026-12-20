@@ -139,4 +139,29 @@ class ShelfConnectionTest {
             assertEquals(listOf(url, "https://pc:4433/drop/"), server.allEndpoints())
         }
     }
+
+    @Test
+    fun serveConnectionOpportunisticallyUpgradesWhenDirectBecomesReachable() = runBlocking {
+        MockWebServer().use { direct ->
+            MockWebServer().use { serve ->
+                serve.enqueue(files())
+                direct.enqueue(ping())
+                direct.enqueue(files())
+                val directUrl = direct.url("/drop/").toString()
+                val serveUrl = serve.url("/drop/").toString()
+                val pairedOnServe = PairedServer(
+                    name = "PC",
+                    directUrl = directUrl,
+                    httpsUrls = emptyList(),
+                    serveUrl = serveUrl,
+                    activeUrl = serveUrl,
+                    transportLabel = "Serve",
+                )
+                val result = WaterDropApi().refreshShelf(pairedOnServe) as ShelfResult.Loaded
+                assertEquals("Direct", result.server.transportLabel)
+                assertEquals(directUrl, result.server.activeUrl)
+                assertEquals("note.txt", result.snapshot.files.single().name)
+            }
+        }
+    }
 }
