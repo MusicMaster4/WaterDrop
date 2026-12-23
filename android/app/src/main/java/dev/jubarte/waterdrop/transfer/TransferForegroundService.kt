@@ -124,7 +124,7 @@ class TransferForegroundService : Service() {
         }
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_waterdrop_logo)
+            .setSmallIcon(R.drawable.ic_stat_waterdrop)
             .setContentTitle(title)
             .setContentText(content)
             .setOngoing(true)
