@@ -17,17 +17,22 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.resumeWithException
 
 data class ShelfSnapshot(
     val files: List<ShelfFile>,
@@ -301,14 +306,45 @@ class WaterDropApi(
             val req = Request.Builder().url(joinUrl(baseUrl, "api/shares/$id"))
                 .header("X-WaterDrop-Share", "1")
                 .method(method, body.toRequestBody(JSON_MEDIA_TYPE)).build()
-            shareClient.newCall(req).execute().use { res ->
-                if (!res.isSuccessful) throw IOException("Check the PC connection and update WaterDrop on the PC.")
-                JSONObject(res.body?.string().orEmpty())
+            shareClient.newCall(req).await().use { res ->
+                val json = runCatching { JSONObject(res.body?.string().orEmpty()) }.getOrNull()
+                if (json?.optBoolean("pending") == true) throw SharePendingException()
+                if (!res.isSuccessful || json == null) {
+                    throw IOException("Check the PC connection and update WaterDrop on the PC.")
+                }
+                json
             }
         }
 
-    suspend fun createLink(baseUrl: String, id: String): String {
-        val raw = shareRequest(baseUrl, id, "POST").getString("url")
+    // Closing the dialog must also drop the request, or the PC would create a
+    // link that nobody receives.
+    private suspend fun Call.await(): Response = suspendCancellableCoroutine { cont ->
+        cont.invokeOnCancellation { cancel() }
+        enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                cont.resumeWithException(e)
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                cont.resume(response) { _, value, _ -> value.close() }
+            }
+        })
+    }
+
+    private class SharePendingException : IOException("The external address is still being published")
+
+    // The PC keeps the same tunnel between requests, so asking again resumes the wait.
+    suspend fun createLink(baseUrl: String, id: String, onSlow: () -> Unit = {}): String {
+        var response: JSONObject? = null
+        while (response == null) {
+            try {
+                response = shareRequest(baseUrl, id, "POST")
+            } catch (_: SharePendingException) {
+                onSlow()
+                delay(1000)
+            }
+        }
+        val raw = response.getString("url")
         val url = raw.toHttpUrlOrNull()
         if (url == null || !url.isHttps || !url.host.endsWith(".trycloudflare.com") || url.fragment.isNullOrBlank()) {
             throw IOException("Invalid external link")

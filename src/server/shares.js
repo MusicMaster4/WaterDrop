@@ -10,6 +10,10 @@ const page = fs.readFileSync(path.join(__dirname, "download.html"), "utf8");
 const token = () => randomBytes(32).toString("base64url");
 const MINUTE = 60000;
 const MAX_LINKS = 64;
+// Answer before clients time out. They ask again while the tunnel starts.
+const START_WAIT = 20000;
+// Leave time to come back for a link after a slow start.
+const READY_IDLE = 10 * MINUTE;
 
 function validLimit(value) {
   return Number.isInteger(value) && value >= 1 && value <= 100;
@@ -17,12 +21,14 @@ function validLimit(value) {
 
 // No private router, URLs, directory serving or user-supplied paths here.
 // Only the private side can mint capabilities, always for an existing file.
-function createShares(store, connect = openTunnel) {
+function createShares(store, connect = openTunnel, startWait = START_WAIT) {
   const links = new Map();
   const tickets = new Map();
   const revisions = new WeakMap();
   let tunnel, starting, controller, idle;
   let transfers = 0;
+  let waiting = 0;
+  let missedFailure = 0;
   let stopped = false;
 
   function live(entry) {
@@ -53,18 +59,55 @@ function createShares(store, connect = openTunnel) {
   const onChange = () => sweep();
   store.on("files-changed", onChange);
 
-  async function create(id) {
+  function start() {
+    controller = new AbortController();
+    const { signal } = controller;
+    starting = connect(handle, stopTunnel, signal)
+      .then(result => {
+        if (signal.aborted) return;
+        tunnel = result;
+        idle = setTimeout(stopTunnel, READY_IDLE);
+        idle.unref();
+      })
+      .catch(err => {
+        // Clients between two requests still need to learn about the failure.
+        if (!waiting) missedFailure = Date.now();
+        throw err;
+      })
+      .finally(() => { starting = null; });
+  }
+
+  // Resolves to false when the tunnel needs longer than one request may take.
+  async function started() {
+    let timer;
+    waiting++;
+    try {
+      return await Promise.race([
+        starting.then(() => true),
+        new Promise(resolve => { timer = setTimeout(resolve, startWait, false); }),
+      ]);
+    } finally {
+      waiting--;
+      clearTimeout(timer);
+    }
+  }
+
+  async function create(id, isGone = () => false) {
     const file = store.get(id);
     if (stopped || !file || file.kind === "folder") throw new Error("File unavailable");
     const revision = revisions.get(file);
     const limit = validLimit(store.settings.shareLimit) ? store.settings.shareLimit : 1;
     if (!tunnel && !starting) {
-      controller = new AbortController();
-      starting = connect(handle, stopTunnel, controller.signal)
-        .then(result => { if (!controller.signal.aborted) tunnel = result; })
-        .finally(() => { starting = null; });
+      const missed = Date.now() - missedFailure < 15000;
+      missedFailure = 0;
+      if (missed) throw new Error("Tunnel unavailable");
+      start();
     }
-    await starting;
+    if (starting && !await started()) {
+      throw Object.assign(new Error("Tunnel is still starting"), { pending: true });
+    }
+    // Never mint a link that nobody will receive.
+    if (isGone()) throw new Error("Request cancelled");
     sweep();
     if (!tunnel || stopped || store.get(id) !== file || revisions.get(file) !== revision || links.size >= MAX_LINKS) {
       throw new Error("Share unavailable");

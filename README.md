@@ -140,7 +140,7 @@ If HTTPS certificates are unavailable, the Wi-Fi isolates clients, or a firewall
 
 ## External links
 
-Choose **Share file → Create external link** on the PC or **⋮ → Share external link → Create link** on Android. Keep the PC awake and WaterDrop running. Initial setup can take several seconds. Use **Copy Tailscale link** for private transfers.
+Choose **Share file → Create external link** on the PC or **⋮ → Share external link → Create link** on Android. Keep the PC awake and WaterDrop running. Initial setup usually takes several seconds, but Cloudflare can take several minutes to publish a new address. You can close the window meanwhile and create the link later. Use **Copy Tailscale link** for private transfers.
 
 - Each external link allows one visit by default. Adjust **Settings → External link visits** on either device to allow 1–100 visits on new links. The PC stores this setting.
 - Anyone with the full link can use it. Opening the page with JavaScript enabled consumes a visit and grants one download for up to ten minutes. Reloading, link scanners that run JavaScript, or an interrupted transfer can use up the link. Ordinary metadata previews do not. Send a new link when needed.
@@ -152,7 +152,7 @@ Choose **Share file → Create external link** on the PC or **⋮ → Share exte
 - The private shelf accepts loopback and Tailscale client addresses. Restrict access to trusted devices with Tailscale ACLs. Clients with shelf access can manage files, create links and change the visit limit.
 - Files stay on the PC until deleted or expired (seven days by default). External transfers stream from the PC without uploading a stored copy to a hosting service.
 - Keep the pairing QR and shelf address private. Creating an external link leaves Tailscale Serve unchanged.
-- Windows builds fetch the pinned cloudflared binary and its license from upstream and verify their SHA-256 digests. The app starts the tunnel only on explicit sharing and keeps the empty tunnel ready for up to 90 seconds after the last download to speed up consecutive shares. Used links and tickets remain invalid.
+- Windows builds fetch the pinned cloudflared binary and its license from upstream and verify their SHA-256 digests. The app starts the tunnel only on explicit sharing and keeps the empty tunnel ready for up to 90 seconds after the last download to speed up consecutive shares. A new tunnel waits up to ten minutes for its first link. Used links and tickets remain invalid.
 
 ## Transfer benchmark
 

@@ -86,15 +86,15 @@ const MAX_CONCURRENT_UPLOADS = 3;
 // large files NEVER freeze at 1% waiting on a full disk copy into IndexedDB.
 const INDEXEDDB_MIRROR_MAX_BYTES = 25 * 1024 * 1024;
 
-function shareRequest(url, method, limit) {
+function shareRequest(url, method, limit, signal) {
   return request(url, {
-    method, headers: { "X-WaterDrop-Share": "1" },
+    method, signal, headers: { "X-WaterDrop-Share": "1" },
     body: limit == null ? undefined : JSON.stringify({ limit }),
   });
 }
 
 const apiDefault = {
-  share: (id, method, limit) => shareRequest("api/shares/" + id, method, limit),
+  share: (id, method, limit, signal) => shareRequest("api/shares/" + id, method, limit, signal),
   framesUrl: id => `api/files/${id}/frames`,
   getInfo: () => request("api/info"),
   getFiles: () => request("api/files"),
@@ -116,7 +116,7 @@ function buildApi(baseUrl = "") {
   const prefix = baseUrl || "";
   const join = (path) => new URL(path, prefix || window.location.href).toString();
   return {
-    share: (id, method, limit) => shareRequest(join("api/shares/" + id), method, limit),
+    share: (id, method, limit, signal) => shareRequest(join("api/shares/" + id), method, limit, signal),
     framesUrl: id => join(`api/files/${id}/frames`),
     getInfo: () => request(join("api/info")),
     getFiles: () => request(join("api/files")),
@@ -2949,7 +2949,7 @@ async function request(url, options = {}) {
   const text = await response.text();
   const body = text ? JSON.parse(text) : {};
   if (!response.ok) {
-    throw new Error(body.error || body.message || `HTTP ${response.status}`);
+    throw Object.assign(new Error(body.error || body.message || `HTTP ${response.status}`), { pending: body.pending === true });
   }
   return body;
 }

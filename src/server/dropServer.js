@@ -1328,8 +1328,11 @@ async function handleApi({ req, res, url, relative, store, getPort, getHttpsPort
     }
     if (req.method === "POST") {
       try {
-        return sendJson(res, 201, await store.shares.create(id));
-      } catch {
+        return sendJson(res, 201, await store.shares.create(id, () => req.socket.destroyed));
+      } catch (err) {
+        if (err.pending) {
+          return sendJson(res, 503, { pending: true, error: "The external address is still being published. Try again in a few minutes." });
+        }
         return sendJson(res, 503, { error: "Could not start the secure tunnel. Check the PC connection and try again." });
       }
     }
