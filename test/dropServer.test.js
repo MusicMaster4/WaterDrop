@@ -141,6 +141,29 @@ test("uploads, lists, previews, downloads, deletes, and clears files", async () 
   }
 });
 
+test("the private shelf refuses internet visitors proxied by Tailscale Funnel and foreign hosts", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "waterdrop-test-"));
+  const server = await createDropServer({ dataDir: root, defaultDownloadDir: root, rendererDir: root, port: 47990, bindHost: "127.0.0.1" });
+  const status = (route, headers) => new Promise((resolve, reject) => {
+    http.get({ host: "127.0.0.1", port: server.port, path: route, headers }, res => {
+      res.resume();
+      resolve(res.statusCode);
+    }).on("error", reject);
+  });
+  try {
+    const Host = "pc.example.ts.net";
+    assert.equal(await status("/drop/api/files", { Host }), 200);
+    for (const route of ["/drop/", "/drop/api/files", "/api/files", "/drop/api/ping"]) {
+      assert.equal(await status(route, { Host, "Tailscale-Funnel-Request": "?1" }), 403);
+    }
+    assert.equal(await status("/drop/api/files", { Host: "attacker.example" }), 403);
+    assert.equal(await status("/drop/api/files", { Host, Origin: "https://attacker.example" }), 403);
+  } finally {
+    await server.close();
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
 test("uploads announce a placeholder before committing", async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "waterdrop-events-test-"));
   const rendererDir = path.join(root, "renderer");

@@ -1167,6 +1167,12 @@ async function createDropServer({ dataDir, defaultDownloadDir, rendererDir, port
 }
 
 async function handleRequest({ req, res, store, rendererDir, getPort, getHttpsPort, getHttpsPorts, eventClients }) {
+  // Tailscale proxies Funnel visitors through loopback, where they would look
+  // like this PC. Tailscale sets this header itself and strips forged copies.
+  if (req.headers["tailscale-funnel-request"] !== undefined) {
+    sendJson(res, 403, { error: "The private shelf is not available on the public internet." });
+    return;
+  }
   const remote = normalizeAddress(req.socket.remoteAddress);
   const ticketed = req.headers["x-waterdrop-ticket"] !== undefined;
   const localInterface = isPrivateV4(normalizeAddress(req.socket.localAddress));

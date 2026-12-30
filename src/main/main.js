@@ -208,7 +208,7 @@ async function createWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       preload,
-      sandbox: false,
+      sandbox: true,
     },
   });
 

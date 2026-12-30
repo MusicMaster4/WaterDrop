@@ -281,3 +281,27 @@ test("after waking up, a link is only created once its address answers", async t
   state = "offline";
   await assert.rejects(shares.create("f"), { pending: false });
 });
+
+test("the address is only saved while instant links are on", async t => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "wd-share-"));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  const saved = path.join(dataDir, "tunnel.json");
+  await fs.writeFile(saved, "{}");
+  const files = [];
+  const store = Object.assign(new EventEmitter(), {
+    dataDir, settings: { instantLinks: true }, saveSettings: async () => {}, notifyFilesChanged() {},
+    get: id => ({ id, kind: "file", expiresAt: Date.now() + 1e6 }),
+  });
+  const shares = createShares(store, (handle, lost, signal, file) => { files.push(file); return new Promise(() => {}); }, 20);
+  t.after(shares.close);
+  shares.refresh();
+  await fs.access(saved);
+  store.settings.instantLinks = false;
+  shares.refresh();
+  await new Promise(resolve => setTimeout(resolve, 50));
+  await assert.rejects(fs.access(saved));
+  const other = createShares(store, (handle, lost, signal, file) => { files.push(file); return new Promise(() => {}); }, 20);
+  t.after(other.close);
+  await assert.rejects(other.create("f"), { pending: true });
+  assert.deepEqual(files, [saved, undefined]);
+});

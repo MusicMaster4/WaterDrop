@@ -121,7 +121,7 @@ function createShares(store, connect = openTunnel, startWait = START_WAIT) {
     retry = null;
     controller = new AbortController();
     const { signal } = controller;
-    starting = connect(handle, stopTunnel, signal, addressFile)
+    starting = connect(handle, stopTunnel, signal, warm() ? addressFile : undefined)
       .then(result => {
         if (signal.aborted) return;
         tunnel = result;
@@ -275,6 +275,8 @@ function createShares(store, connect = openTunnel, startWait = START_WAIT) {
     create, revoke,
     // Call at startup and when the setting changes.
     refresh() {
+      // Without instant links, every connection uses a new address.
+      if (addressFile && store.settings.instantLinks === false) fs.promises.rm(addressFile, { force: true }).catch(() => {});
       keepWarm();
       sweep();
     },
