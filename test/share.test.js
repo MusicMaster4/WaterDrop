@@ -165,14 +165,14 @@ test("expired files invalidate both unopened links and active reservations", asy
   assert.equal((await api("shares/" + file.id, { method: "POST", headers })).status, 404);
 });
 
-function gate(startWait) {
+function gate(startWait, instantLinks = false) {
   const file = { id: "f", name: "a.txt", size: 1, kind: "file", expiresAt: Date.now() + 1e6 };
-  const store = Object.assign(new EventEmitter(), { get: id => id === "f" ? file : undefined, settings: {} });
+  const store = Object.assign(new EventEmitter(), { get: id => id === "f" ? file : undefined, settings: { instantLinks }, saveSettings: async () => {}, notifyFilesChanged() {} });
   const starts = [];
   const shares = createShares(store, (handle, lost, signal) => new Promise((resolve, reject) => {
     starts.push({ resolve, reject, signal });
   }), startWait);
-  return { shares, starts };
+  return { shares, starts, store };
 }
 
 test("a slow tunnel stays alive between requests and is never restarted", async t => {
@@ -205,4 +205,79 @@ test("a tunnel failure between requests is reported once, then a retry starts ov
   await assert.rejects(waiting, /Tunnel stopped/);
   await assert.rejects(shares.create("f"), { pending: true });
   assert.equal(starts.length, 3);
+});
+
+test("the first link turns instant links on, and a declined setting stays off", async t => {
+  const on = gate(20, null);
+  const off = gate(20, false);
+  t.after(on.shares.close);
+  t.after(off.shares.close);
+  on.shares.refresh();
+  off.shares.refresh();
+  assert.equal(on.starts.length + off.starts.length, 0);
+  await assert.rejects(on.shares.create("f"), { pending: true });
+  await assert.rejects(off.shares.create("f"), { pending: true });
+  assert.equal(on.store.settings.instantLinks, true);
+  assert.equal(off.store.settings.instantLinks, false);
+});
+
+test("instant links connect at startup and stay connected without any link", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
+  const { shares, starts, store } = gate(20, true);
+  t.after(shares.close);
+  const settle = () => new Promise(setImmediate);
+  shares.refresh();
+  assert.equal(starts.length, 1);
+  // A failure in the background retries by itself.
+  starts[0].reject(new Error("offline"));
+  await settle();
+  t.mock.timers.tick(5000);
+  assert.equal(starts.length, 2);
+  let state = "ok";
+  starts[1].resolve({ origin: "https://a.trycloudflare.com", check: async () => state });
+  await settle();
+  for (let i = 0; i < 60; i++) { t.mock.timers.tick(60000); await settle(); }
+  assert.equal(starts[1].signal.aborted, false);
+  const { url } = await shares.create("f");
+  assert.match(url, /^https:\/\/a\.trycloudflare/);
+  // Offline keeps the address. Gone replaces it.
+  state = "offline";
+  for (let i = 0; i < 60; i++) { t.mock.timers.tick(60000); await settle(); }
+  assert.equal(starts[1].signal.aborted, false);
+  state = "gone";
+  for (let i = 0; i < 12; i++) { t.mock.timers.tick(10000); await settle(); }
+  assert.equal(starts[1].signal.aborted, true);
+  assert.equal(starts.length, 3);
+  // Turning the setting off lets the empty tunnel close.
+  starts[2].resolve({ origin: "https://b.trycloudflare.com", check: async () => "ok" });
+  await settle();
+  store.settings.instantLinks = false;
+  shares.refresh();
+  t.mock.timers.tick(10 * 60000);
+  await settle();
+  assert.equal(starts[2].signal.aborted, true);
+  t.mock.timers.tick(60 * 60000);
+  assert.equal(starts.length, 3);
+});
+
+test("after waking up, a link is only created once its address answers", async t => {
+  const { shares, starts } = gate(20, true);
+  t.after(shares.close);
+  let state = "ok";
+  let checks = 0;
+  shares.refresh();
+  starts[0].resolve({ origin: "https://a.trycloudflare.com", check: async () => { checks++; return state; } });
+  await new Promise(setImmediate);
+  await shares.create("f");
+  assert.equal(checks, 0);
+  const now = Date.now();
+  t.mock.method(Date, "now", () => now + 200000);
+  state = "ok";
+  await shares.create("f");
+  assert.equal(checks, 1);
+  Date.now.mock.mockImplementation(() => now + 900000 + checks * 100);
+  state = "gone";
+  await assert.rejects(shares.create("f"), { pending: true });
+  state = "offline";
+  await assert.rejects(shares.create("f"), { pending: false });
 });

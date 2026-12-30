@@ -11,6 +11,13 @@ const PUBLISH_LIMIT = 30 * 60000;
 // Asking a recursive resolver before publication can cache NXDOMAIN for
 // a minute. Never connect to an address returned by the hint: the actual
 // HTTPS request still uses the system resolver and full TLS validation.
+async function findAuthority(local, authority) {
+  const servers = await local.resolveNs("trycloudflare.com");
+  const name = servers.find(ns => /^[a-z0-9-]+\.ns\.cloudflare\.com$/i.test(ns));
+  if (!name) throw new Error("Unknown DNS provider");
+  authority.setServers(await local.resolve4(name));
+}
+
 async function waitForRecord(host, signal) {
   const local = new Resolver({ tries: 1, timeout: 1500 });
   const authority = new Resolver({ tries: 1, timeout: 1500 });
@@ -18,10 +25,7 @@ async function waitForRecord(host, signal) {
   signal.throwIfAborted();
   signal.addEventListener("abort", cancel, { once: true });
   try {
-    const servers = await local.resolveNs("trycloudflare.com");
-    const name = servers.find(ns => /^[a-z0-9-]+\.ns\.cloudflare\.com$/i.test(ns));
-    if (!name) throw new Error("Unknown DNS provider");
-    authority.setServers(await local.resolve4(name));
+    await findAuthority(local, authority);
     let failures = 0;
     for (let attempt = 0; ; attempt++) {
       signal.throwIfAborted();
@@ -40,9 +44,9 @@ async function waitForRecord(host, signal) {
   }
 }
 
-async function waitForPage(origin, signal, { record = waitForRecord, request = fetch, sleep = delay } = {}) {
+async function waitForPage(origin, signal, { record = waitForRecord, request = fetch, sleep = delay, limit = PUBLISH_LIMIT } = {}) {
   const start = Date.now();
-  const deadline = AbortSignal.any([signal, AbortSignal.timeout(PUBLISH_LIMIT)]);
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(limit)]);
   try {
     await record(new URL(origin).hostname, deadline);
   } catch {
@@ -64,4 +68,28 @@ async function waitForPage(origin, signal, { record = waitForRecord, request = f
   }
 }
 
-module.exports = { waitForPage };
+async function recordExists(host) {
+  const local = new Resolver({ tries: 1, timeout: 1500 });
+  const authority = new Resolver({ tries: 1, timeout: 1500 });
+  await findAuthority(local, authority);
+  try {
+    return (await authority.resolve4(host)).length > 0;
+  } catch (err) {
+    if (err.code === "ENOTFOUND") return false;
+    throw err;
+  }
+}
+
+// "gone" means Cloudflare answered and the address does not lead here.
+// "offline" says nothing about the address, which may still recover.
+async function checkPage(origin, { exists = recordExists, request = fetch } = {}) {
+  try {
+    const response = await request(origin, { redirect: "error", signal: AbortSignal.timeout(4000) });
+    await response.body?.cancel().catch(() => {});
+    return response.ok && response.headers.get("x-waterdrop-page") === "1" ? "ok" : "gone";
+  } catch {
+    return await exists(new URL(origin).hostname).catch(() => true) ? "offline" : "gone";
+  }
+}
+
+module.exports = { waitForPage, checkPage };

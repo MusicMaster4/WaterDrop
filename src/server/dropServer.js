@@ -91,6 +91,8 @@ class FileStore extends EventEmitter {
       downloadDir: defaultDownloadDir,
       retentionDays: 7,
       shareLimit: 1,
+      // Unset until the first external link, then on unless turned off.
+      instantLinks: null,
       startOnLogin: false,
       startMinimized: true,
       minimizeToTray: true,
@@ -1126,6 +1128,8 @@ async function createDropServer({ dataDir, defaultDownloadDir, rendererDir, port
     store.notifyNetworkChanged("https-ready");
     return actualHttpsPorts[0] || null;
   }
+
+  store.shares.refresh();
 
   return {
     port: actualPort,

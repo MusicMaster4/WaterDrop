@@ -295,7 +295,7 @@ function wireIpc() {
   }));
 
   ipcMain.handle("waterdrop:set-settings", async (_event, patch) => {
-    const allowed = ["startOnLogin", "startMinimized", "minimizeToTray", "onboardingComplete"];
+    const allowed = ["startOnLogin", "startMinimized", "minimizeToTray", "onboardingComplete", "instantLinks"];
     for (const key of allowed) {
       if (Object.prototype.hasOwnProperty.call(patch || {}, key)) {
         dropServer.store.settings[key] = Boolean(patch[key]);
@@ -308,6 +308,7 @@ function wireIpc() {
       }
     }
     await dropServer.store.saveSettings();
+    dropServer.store.shares.refresh();
     applyLoginSettings();
     return {
       ok: true,

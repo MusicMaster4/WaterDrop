@@ -1584,6 +1584,18 @@ export default function App() {
               </label>
               <label className="toggle-row">
                 <span>
+                  <span className="toggle-title">Instant external links</span>
+                  <span className="toggle-sub mono small muted">Keeps an address ready.</span>
+                </span>
+                <input
+                  className="switch"
+                  type="checkbox"
+                  checked={settings.instantLinks === true}
+                  onChange={(event) => updateSetting({ instantLinks: event.target.checked })}
+                />
+              </label>
+              <label className="toggle-row">
+                <span>
                   <span className="toggle-title">External link visits</span>
                   <span className="toggle-sub mono small muted">Applies to new links.</span>
                 </span>

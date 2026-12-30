@@ -2,7 +2,7 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { waitForPage } = require("../src/server/tunnelReady");
+const { waitForPage, checkPage } = require("../src/server/tunnelReady");
 
 const origin = "https://example.trycloudflare.com";
 const ready = () => new Response("WaterDrop", { headers: { "x-waterdrop-page": "1" } });
@@ -43,4 +43,15 @@ test("stopping a tunnel cancels its readiness check", async () => {
     record: async () => { controller.abort(); },
     request: async () => assert.fail("Probe after cancellation"),
   }), { name: "AbortError" });
+});
+
+test("an address is only gone when Cloudflare says so, never because the PC is offline", async () => {
+  const offline = async () => { throw new Error("network"); };
+  const never = async () => assert.fail("Unexpected DNS query");
+  assert.equal(await checkPage(origin, { request: async () => ready(), exists: never }), "ok");
+  assert.equal(await checkPage(origin, { request: async () => new Response("", { status: 530 }), exists: never }), "gone");
+  assert.equal(await checkPage(origin, { request: async () => new Response("other"), exists: never }), "gone");
+  assert.equal(await checkPage(origin, { request: offline, exists: async () => false }), "gone");
+  assert.equal(await checkPage(origin, { request: offline, exists: async () => true }), "offline");
+  assert.equal(await checkPage(origin, { request: offline, exists: offline }), "offline");
 });
