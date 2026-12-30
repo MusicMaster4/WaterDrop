@@ -6,9 +6,10 @@ const http = require("node:http");
 const fs = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
-const { once } = require("node:events");
+const { EventEmitter, once } = require("node:events");
 const { createDropServer } = require("../src/server/dropServer");
 const { webLink } = require("../src/server/content");
+const { createShares } = require("../src/server/shares");
 
 const headers = { "X-WaterDrop-Share": "1" };
 
@@ -162,4 +163,46 @@ test("expired files invalidate both unopened links and active reservations", asy
   assert.equal((await claim(spare)).status, 410);
   assert.equal((await download(link, ticket)).status, 410);
   assert.equal((await api("shares/" + file.id, { method: "POST", headers })).status, 404);
+});
+
+function gate(startWait) {
+  const file = { id: "f", name: "a.txt", size: 1, kind: "file", expiresAt: Date.now() + 1e6 };
+  const store = Object.assign(new EventEmitter(), { get: id => id === "f" ? file : undefined, settings: {} });
+  const starts = [];
+  const shares = createShares(store, (handle, lost, signal) => new Promise((resolve, reject) => {
+    starts.push({ resolve, reject, signal });
+  }), startWait);
+  return { shares, starts };
+}
+
+test("a slow tunnel stays alive between requests and is never restarted", async t => {
+  const { shares, starts } = gate(20);
+  t.after(shares.close);
+  for (let i = 0; i < 3; i++) await assert.rejects(shares.create("f"), { pending: true });
+  assert.equal(starts.length, 1);
+  assert.equal(starts[0].signal.aborted, false);
+  // Ready while nobody is asking: the next request gets a link right away.
+  starts[0].resolve({ origin: "https://a.trycloudflare.com" });
+  await new Promise(setImmediate);
+  await assert.rejects(shares.create("f", () => true), /cancelled/);
+  assert.match((await shares.create("f")).url, /^https:\/\/a\.trycloudflare\.com\/#[\w-]{43}$/);
+  assert.equal(starts.length, 1);
+});
+
+test("a tunnel failure between requests is reported once, then a retry starts over", async t => {
+  const { shares, starts } = gate(20);
+  t.after(shares.close);
+  await assert.rejects(shares.create("f"), { pending: true });
+  starts[0].reject(new Error("Tunnel stopped"));
+  await new Promise(setImmediate);
+  await assert.rejects(shares.create("f"), err => !err.pending);
+  assert.equal(starts.length, 1);
+  await assert.rejects(shares.create("f"), { pending: true });
+  assert.equal(starts.length, 2);
+  // A client that is waiting gets the failure itself and can retry at once.
+  const waiting = shares.create("f");
+  starts[1].reject(new Error("Tunnel stopped"));
+  await assert.rejects(waiting, /Tunnel stopped/);
+  await assert.rejects(shares.create("f"), { pending: true });
+  assert.equal(starts.length, 3);
 });

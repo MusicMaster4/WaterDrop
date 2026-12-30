@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Status bar icon. Android keeps only the alpha channel of small icons and tints it,
+  so this must stay a transparent silhouette: ic_waterdrop_logo has an opaque
+  background and would show up as a solid square.
+  Paths use the coordinates of the 256px logo; the group crops them to the mark.
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="168"
+    android:viewportHeight="168">
+    <group
+        android:translateX="-44"
+        android:translateY="-37">
+        <path
+            android:pathData="M128,79 L113,100 L107,108 C101,116 97,125 97,136 A31,31 0 0,0 159,136 C159,125 155,116 149,108 L143,100 Z"
+            android:strokeWidth="12"
+            android:strokeColor="#FFFFFFFF"
+            android:strokeLineJoin="round" />
+        <path
+            android:pathData="M84,108 A30,30 0 0,0 84,148 M172,108 A30,30 0 0,1 172,148"
+            android:strokeWidth="9.5"
+            android:strokeColor="#FFFFFFFF"
+            android:strokeLineCap="round" />
+        <path
+            android:pathData="M69,93 A52,52 0 0,0 69,163 M187,93 A52,52 0 0,1 187,163"
+            android:strokeWidth="9.5"
+            android:strokeColor="#FFFFFFFF"
+            android:strokeLineCap="round" />
+    </group>
+</vector>

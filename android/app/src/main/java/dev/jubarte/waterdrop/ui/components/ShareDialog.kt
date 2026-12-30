@@ -52,6 +52,7 @@ fun ShareDialog(file: ShelfFile, limit: Int, base: String, api: WaterDropApi, on
     val scope = rememberCoroutineScope()
     var link by remember(file.id) { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
+    var slow by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf("") }
     fun perform(revoke: Boolean) {
         busy = true
@@ -63,15 +64,16 @@ fun ShareDialog(file: ShelfFile, limit: Int, base: String, api: WaterDropApi, on
                     link = null
                     message = "Links revoked"
                 } else {
-                    link = api.createLink(base, file.id)
+                    link = api.createLink(base, file.id) { slow = true }
                 }
             }.onFailure { message = it.message ?: "Could not update links" }
             busy = false
+            slow = false
         }
     }
     AlertDialog(
         containerColor = Noir.PanelSolid,
-        onDismissRequest = { if (!busy) onDismiss() },
+        onDismissRequest = onDismiss,
         title = { Text("External link") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -79,7 +81,10 @@ fun ShareDialog(file: ShelfFile, limit: Int, base: String, api: WaterDropApi, on
                 Text("$limit ${if (limit == 1) "visit" else "visits"} · Up to 24 h", color = Noir.Silver)
                 if (busy) {
                     LinearProgressIndicator(Modifier.fillMaxWidth())
-                    Text("Connecting…")
+                    Text(
+                        if (slow) "Cloudflare is slow to publish the address. This can take several minutes. You can close this window and create the link later."
+                        else "Connecting…"
+                    )
                 } else {
                     val url = link
                     if (url == null) {
@@ -109,6 +114,6 @@ fun ShareDialog(file: ShelfFile, limit: Int, base: String, api: WaterDropApi, on
         dismissButton = {
             TextButton(enabled = !busy, onClick = { perform(true) }) { Text("Revoke links") }
         },
-        confirmButton = { TextButton(enabled = !busy, onClick = onDismiss) { Text("Close") } },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } },
     )
 }
